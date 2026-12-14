@@ -77,15 +77,16 @@ _PluginRelaxWorkChain = WorkflowFactory("abacus.relax")
 _EosWorkChain = WorkflowFactory("uranium.eos.abacus")
 
 #: Default abacus.relax settings for the distorted cells: relax atomic
-#: positions only (the cell is fixed by the strain) with the same force
-#: criterion as the relax protocol (0.05 eV/Å).
+#: positions only (the cell is fixed by the strain) with the project-wide
+#: force criterion (0.005 eV/Å, same as ``parameters/relax.yml`` /
+#: ``parameters/elastic.yml`` since 2026-11).
 DEFAULT_RELAX_SETTINGS = {
     "relax_type": "positions",  # RelaxType.POSITIONS: atoms only, cell fixed
     "perform": True,
     "relax_method": "cg",
     "max_ionic_steps": 50,
-    "force_cutoff": 0.05,  # eV/Å (force_thr_ev)
-    "stress_cutoff": 1.0,  # kBar (stress_thr; unused for positions relax)
+    "force_cutoff": 0.005,  # eV/Å (force_thr_ev)
+    "stress_cutoff": 0.5,  # kBar (stress_thr; unused for positions relax)
 }
 
 

@@ -143,6 +143,16 @@ class FleurBandAndDosWorkChain(WorkChain):
             help="Serial scheduler options for inpgen.",
         )
         spec.input(
+            "scf.options",
+            valid_type=orm.Dict,
+            required=False,
+            help=(
+                "Parallel scheduler options for the SCF branch. Without it "
+                "the plugin falls back to 1 MPI and a 6 h walltime, which "
+                "makes a 30-atom SCF take ~70 min per iteration."
+            ),
+        )
+        spec.input(
             "band_wf",
             valid_type=orm.Dict,
             help="wf_parameters for the band run (mode='band').",

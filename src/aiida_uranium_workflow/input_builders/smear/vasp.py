@@ -115,6 +115,7 @@ class VaspAdapter(SoftwareAdapter):
         if sigma_list:
             inputs["sigma_list"] = orm.List(list=sigma_list)
 
+        self._inject_ldau_mapping(inputs)
         self._inject_options(inputs, options)
 
         return AdaptedInputs(

@@ -664,3 +664,153 @@ lcao_purif_dump:
         smearing_sigma: 0.0073529411764706
   kpoints_mesh: [1,1,1]
   pseudo_family: sg15_sz
+
+lcao_purif_dump_14ve:
+  # 与 lcao_purif_dump **逐项相同**，唯一差别是赝势/基组换成 14ve 家族
+  #   sg15_14ve_150Ry_sz = U.pbe-n-nc(14ve).UPF + U_gga_9au_150Ry_3s2p2d1f.orb
+  #   （26 函数/原子、rcut 9 au —— 基组与 32ve 的 sg15_sz **完全同构**，
+  #    所以 S 矩阵逐元素相同，只有 H 因赝势不同而变）
+  # 2026-11-03 起用于 15_dm_purification 的第二份 dump（H_432_14ve/S_432_14ve），
+  # 目的是检验"换 14ve 赝势后 ρ 是否变得更可截断"。
+  abacus:
+    parameters:
+      input:
+        nelec: 0.0
+        basis_type: lcao
+        nspin: 1
+        ecutwfc: 65
+        scf_thr: 1e-6
+        scf_nmax: 100
+        calculation: scf
+        gamma_only: 1
+        ks_solver: genelpa
+        symmetry: 0
+        mixing_beta: 0.5
+        mixing_ndim: 8
+        out_chg: -1
+        out_mat_hs: "1 12"
+        smearing_method: fd
+        smearing_sigma: 0.0073529411764706
+  kpoints_mesh: [1,1,1]
+  pseudo_family: sg15_14ve_150Ry_sz
+
+lcao_purif_dump_14ve_mr:
+  # = lcao_purif_dump_14ve，只改 mixing 路径（不改物理）：
+  #   14ve 赝势 + ecutwfc 65 Ry 下，SCF 电荷密度误差在 3e-5 ~ 5e-4 之间持续振荡，
+  #   100 步内到不了 1e-6（2026-11-03 实测：ELEC 19 时 7.4e-5，ELEC 30+ 仍在 1e-4 量级）。
+  #   ρ 的噪声 ~1e-4 会污染 δ=1e-5 的 nnz 判据，所以必须收敛后再 dump。
+  #   mixing_restart 1e-2 + mixing_ndim 24 是本项目在 11×11×11 上验证过的振荡修复；
+  #   它只改收敛路径，不改不动点，因此与 lcao_purif_dump 的结果仍可比。
+  abacus:
+    parameters:
+      input:
+        nelec: 0.0
+        basis_type: lcao
+        nspin: 1
+        ecutwfc: 65
+        scf_thr: 1e-6
+        scf_nmax: 100
+        calculation: scf
+        gamma_only: 1
+        ks_solver: genelpa
+        symmetry: 0
+        mixing_beta: 0.5
+        mixing_ndim: 24
+        mixing_restart: 1e-2
+        out_chg: -1
+        out_mat_hs: "1 12"
+        smearing_method: fd
+        smearing_sigma: 0.0073529411764706
+  kpoints_mesh: [1,1,1]
+  pseudo_family: sg15_14ve_150Ry_sz
+
+lcao_purif_dump_14ve_b2:
+  # = lcao_purif_dump_14ve，只把 mixing_beta 0.5 -> 0.2、mixing_ndim 8 -> 24（纯收敛路径）。
+  # 实测（2026-11-03）：
+  #   beta 0.5/ndim 8   -> ELEC 9~35 在 3e-5 ~ 5e-4 之间振荡，到不了 1e-6；已 kill。
+  #   mixing_restart 1e-2 + ndim 24 -> 在 ELEC 4 触发重启后 drho 反弹到 0.278，
+  #     之后每步只降 ~7%（1.5e-2 -> 1.24e-2 -> 1.16e-2），100 步内到不了 1e-6；已 kill。
+  #   故改用小 beta + 长历史。
+  abacus:
+    parameters:
+      input:
+        nelec: 0.0
+        basis_type: lcao
+        nspin: 1
+        ecutwfc: 65
+        scf_thr: 1e-6
+        scf_nmax: 100
+        calculation: scf
+        gamma_only: 1
+        ks_solver: genelpa
+        symmetry: 0
+        mixing_beta: 0.2
+        mixing_ndim: 24
+        out_chg: -1
+        out_mat_hs: "1 12"
+        smearing_method: fd
+        smearing_sigma: 0.0073529411764706
+  kpoints_mesh: [1,1,1]
+  pseudo_family: sg15_14ve_150Ry_sz
+
+lcao_purif_dump_14ve_100Ry:
+  # = lcao_purif_dump_14ve，但 ecutwfc 65 -> 100 Ry，mixing 改成生产 415106 的配方
+  # （0.5 / ndim 24 / gg0_min 0.0）。理由：14ve 的 U 是 Troullier-Martins NC，
+  # rcut_local = 2.2 bohr、含 6p 半芯，65 Ry 下电荷密度误差卡在 ~1e-4 下不去
+  # （beta 0.5/ndim 8、beta 0.2/ndim 24、mixing_restart 三条路径实测都一样），
+  # 而同一 65 Ry 下 32ve 的 sg15_sz 能到 4.0e-7 —— 说明是赝势对截能的硬要求。
+  # 415106（2000 原子、14ve）生产上用的就是 100 Ry。
+  # 唯一保留的实验目的是 ρ 的稀疏性；截能只影响 H 的积分精度，不影响下面的判据。
+  abacus:
+    parameters:
+      input:
+        nelec: 0.0
+        basis_type: lcao
+        nspin: 1
+        ecutwfc: 100
+        scf_thr: 1e-6
+        scf_nmax: 100
+        calculation: scf
+        gamma_only: 1
+        ks_solver: genelpa
+        symmetry: 0
+        mixing_beta: 0.5
+        mixing_ndim: 24
+        mixing_gg0_min: 0.0
+        out_chg: -1
+        out_mat_hs: "1 12"
+        smearing_method: fd
+        smearing_sigma: 0.0073529411764706
+  kpoints_mesh: [1,1,1]
+  pseudo_family: sg15_14ve_150Ry_sz
+
+lcao_14ve_100Ry_conv:
+  # 大胞（2662 / 3456 原子）SCF 收敛实验（2026-11-03）。
+  # 生产口径：14ve 家族 sg15_14ve_150Ry_sz（U = 26 函数/原子、rcut 9 au）、
+  #   ecutwfc 100 Ry（65 Ry 下 14ve 的密度误差下不去，见 purif_432atoms_14ve.md §1）、
+  #   Γ-only、genelpa、symmetry 0。
+  # 配方取自 416 条历史日志里 2000 原子档唯一收敛过的组合：
+  #   smearing fd σ = 0.015 Ry (0.2 eV) + mixing_beta 0.5 + mixing_ndim 24 + broyden。
+  # scf_nmax 20：384005 实测 2662 原子 ~2250 s/步，20 步 ≈ 12.5 h，d2_ys 48 h 装得下。
+  # scf_thr 1e-4：与 384005 / 416 条历史日志同口径，便于直接比较"能不能收敛"。
+  abacus:
+    parameters:
+      input:
+        nelec: 0.0
+        basis_type: lcao
+        nspin: 1
+        ecutwfc: 100
+        scf_thr: 1e-4
+        scf_nmax: 20
+        calculation: scf
+        gamma_only: 1
+        ks_solver: genelpa
+        symmetry: 0
+        mixing_type: broyden
+        mixing_beta: 0.5
+        mixing_ndim: 24
+        out_chg: -1
+        smearing_method: fd
+        smearing_sigma: 0.015
+  kpoints_mesh: [1,1,1]
+  pseudo_family: sg15_14ve_150Ry_sz

@@ -132,6 +132,11 @@ PER_CELL_SCF_KEYS = (
     "mixing_gg0",
     "mixing_restart",
     "mixing_dmr",
+    # DFT+U convergence knob: ABACUS ramps U from 0 to the preset value in
+    # steps of ``uramping`` eV instead of jumping to it. Needs per-cell use on
+    # the large vacancy cells (the U=0-free cells are unaffected), and
+    # ABACUS >= 3.6.1 (cluster runs v3.10.0).
+    "uramping",
     "smearing_method",
     "smearing_sigma",
     "ks_solver",
@@ -366,3 +371,52 @@ def count_atoms(structure) -> Dict[str, int]:
     from collections import Counter
 
     return dict(Counter(site.kind_name for site in structure.sites))
+
+
+def defect_center(host_structure, defect: Dict[str, Any]) -> np.ndarray:
+    """Cartesian position of the defect site in the host supercell frame.
+
+    For a vacancy the centre is the *removed* site (``site_index`` in the
+    host supercell); for an interstitial it is the inserted fractional
+    ``position`` converted with the host cell. Used to build selective
+    relaxation flags (only atoms near the defect move).
+    """
+    d = dict(defect)
+    cell = np.asarray(host_structure.cell, dtype=float)
+    if str(d.get("type", "")).lower() == "vacancy":
+        index = int(d["site_index"])
+        sites = list(host_structure.sites)
+        if index < 0 or index >= len(sites):
+            raise ValueError(
+                f"vacancy site_index {index} out of range for a host cell "
+                f"with {len(sites)} sites"
+            )
+        return np.asarray(sites[index].position, dtype=float)
+    # interstitial: fractional coordinate inside the supercell
+    return np.asarray(d["position"], dtype=float) @ cell
+
+
+def selective_dynamics_flags(structure, center, radius: float):
+    """Per-atom ``[move_x, move_y, move_z]`` flags for selective relaxation.
+
+    Atoms whose minimum-image distance to ``center`` is ``<= radius`` are
+    free to move (``[True, True, True]``), all others are fixed
+    (``[False, False, False]``). ``radius <= 0`` returns ``None`` (= relax
+    every atom), which is what the backends expect when selective
+    relaxation is disabled.
+    """
+    radius = float(radius)
+    if radius <= 0.0:
+        return None
+    cell = np.asarray(structure.cell, dtype=float)
+    inv_cell = np.linalg.inv(cell)
+    center = np.asarray(center, dtype=float)
+    flags = []
+    for site in structure.sites:
+        frac = (np.asarray(site.position, dtype=float) - center) @ inv_cell
+        frac -= np.round(frac)  # minimum image
+        distance = float(np.linalg.norm(frac @ cell))
+        flags.append(
+            [True, True, True] if distance <= radius else [False, False, False]
+        )
+    return flags

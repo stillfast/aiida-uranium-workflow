@@ -37,6 +37,61 @@ class TestProtocolParser:
         assert out["abacus"]["defect"]["type"] == "vacancy"
         assert out["fleur"]["defect"]["type"] == "interstitial"
 
+    def test_shared_block_is_merged_into_every_backend(self):
+        """``shared:`` avoids repeating backend-agnostic keys per backend."""
+        proto = {
+            "shared": {
+                "supercell_matrix": [2, 2, 2],
+                "defect": {"type": "vacancy", "site_index": 0, "element": "U"},
+                "relax": {"kpoints_mesh": [2, 2, 2], "verify_forces": True},
+            },
+            "abacus": {
+                "relax": {"parameters": {"scf_thr": 1e-4}},
+            },
+            "vasp": {
+                "relax": {"parameters": {"encut": 300}},
+            },
+        }
+        out = parse_defects_protocol(proto)
+        assert set(out) == {"abacus", "vasp"}  # only the listed backends
+        assert out["abacus"]["supercell_matrix"] == [2, 2, 2]
+        assert out["vasp"]["defect"]["element"] == "U"
+        # nested dicts merge; the backend block wins on conflicts
+        assert out["abacus"]["relax"] == {
+            "parameters": {"scf_thr": 1e-4},
+            "kpoints_mesh": [2, 2, 2],
+            "verify_forces": True,
+        }
+        assert out["vasp"]["relax"]["parameters"] == {"encut": 300}
+        # the shared section itself is not a backend block
+        assert "shared" not in out
+
+    def test_shared_only_preset_applies_to_all_backends(self):
+        proto = {"shared": {"supercell_matrix": [2, 2, 2]}}
+        out = parse_defects_protocol(proto)
+        assert set(out) == {"abacus", "fleur", "vasp"}
+        for block in out.values():
+            assert block["supercell_matrix"] == [2, 2, 2]
+
+    def test_shared_backend_override_wins(self):
+        proto = {
+            "shared": {"supercell_matrix": [2, 2, 2], "relax_settings": {"force_cutoff": 0.05}},
+            "abacus": {"relax_settings": {"force_cutoff": 0.1, "relax_method": "bfgs"}},
+        }
+        out = parse_defects_protocol(proto)
+        assert out["abacus"]["relax_settings"] == {
+            "force_cutoff": 0.1,
+            "relax_method": "bfgs",
+        }
+
+    def test_unknown_key_warns(self, recwarn):
+        parse_defects_protocol({"abacus": {}, "abasus": {"defect": {}}})
+        assert any("unknown key" in str(w.message) for w in recwarn.list)
+
+    def test_shared_must_be_mapping(self):
+        with pytest.raises(ValueError, match="must be a mapping"):
+            parse_defects_protocol({"shared": ["not", "a", "dict"]})
+
     def test_empty(self):
         assert parse_defects_protocol(None) == {}
         assert parse_defects_protocol({}) == {}
@@ -175,6 +230,194 @@ class TestAdapters:
         assert "abacus" in inputs["base"]
         assert "code" in inputs["base"]["abacus"]
 
+    def test_scf_thr_per_atom_becomes_a_workchain_input(
+        self, aiida_profile, aiida_localhost
+    ):
+        """Protocol ``scf_thr_per_atom`` → WorkChain input, not an ABACUS key."""
+        from aiida import orm
+
+        from aiida_uranium_workflow.workflows.defects.abacus import (
+            AbacusDefectsWorkChain,
+        )
+
+        computer = aiida_localhost
+        orm.InstalledCode(
+            label="defects_thr_abacus",
+            computer=computer,
+            filepath_executable="/bin/true",
+        ).store()
+        adapter = AbacusDefectsAdapter(
+            code_label=f"defects_thr_abacus@{computer.label}",
+            software_params={
+                "parameters": {"input": {"calculation": "scf", "scf_thr": 1e-4}},
+                "kpoints_mesh": [4, 4, 4],
+                "pseudo_family": "sg15_sz",
+            },
+            metadata={},
+            workflow_data={
+                "abacus": {
+                    "supercell_matrix": [2, 2, 2],
+                    "scf_thr_per_atom": 1e-6,
+                    "defect": {
+                        "type": "vacancy", "site_index": 0,
+                        "element": "U", "label": "vac_U_0",
+                    },
+                    "wf_parameters": {"mode": "scf"},
+                }
+            },
+            extra_codes={},
+        )
+        inputs = adapter._build_workchain_inputs(_bcc_uranium())
+        assert inputs["scf_thr_per_atom"].value == pytest.approx(1e-6)
+        assert "scf_thr_per_atom" not in inputs["base"]["abacus"][
+            "parameters"
+        ].get_dict()["input"]
+        err = AbacusDefectsWorkChain.spec().inputs.validate(inputs)
+        assert err is None, f"spec validation failed: {err}"
+
+    def test_relax_block_forwarded_as_workchain_input(
+        self, aiida_profile, aiida_localhost
+    ):
+        """Protocol ``relax`` block → WorkChain input (ABACUS relax only)."""
+        from aiida import orm
+
+        from aiida_uranium_workflow.workflows.defects.abacus import (
+            AbacusDefectsWorkChain,
+        )
+
+        computer = aiida_localhost
+        orm.InstalledCode(
+            label="defects_relax_block_abacus",
+            computer=computer,
+            filepath_executable="/bin/true",
+        ).store()
+        adapter = AbacusDefectsAdapter(
+            code_label=f"defects_relax_block_abacus@{computer.label}",
+            software_params={
+                "parameters": {"input": {"calculation": "scf", "scf_thr": "1e-4"}},
+                "kpoints_mesh": [4, 4, 4],
+                "pseudo_family": "sg15_sz",
+            },
+            metadata={},
+            workflow_data={
+                "abacus": {
+                    "supercell_matrix": [2, 2, 2],
+                    "defect": {
+                        "type": "vacancy", "site_index": 0,
+                        "element": "U", "label": "vac_U_0",
+                    },
+                    "wf_parameters": {"mode": "relax"},
+                    "relax_settings": {"force_cutoff": 0.05},
+                    "relax": {
+                        "parameters": {"scf_thr": "1e-4"},
+                        "kpoints_mesh": [2, 2, 2],
+                    },
+                }
+            },
+            extra_codes={},
+        )
+        inputs = adapter._build_workchain_inputs(_bcc_uranium())
+        assert inputs["relax"].get_dict() == {
+            "parameters": {"scf_thr": "1e-4"},
+            "kpoints_mesh": [2, 2, 2],
+        }
+        err = AbacusDefectsWorkChain.spec().inputs.validate(inputs)
+        assert err is None, f"spec validation failed: {err}"
+
+    def test_relax_block_absent_by_default(self, aiida_profile, aiida_localhost):
+        from aiida import orm
+
+        computer = aiida_localhost
+        orm.InstalledCode(
+            label="defects_no_relax_block",
+            computer=computer,
+            filepath_executable="/bin/true",
+        ).store()
+        adapter = AbacusDefectsAdapter(
+            code_label=f"defects_no_relax_block@{computer.label}",
+            software_params={
+                "parameters": {"input": {"calculation": "scf"}},
+                "kpoints_mesh": [4, 4, 4],
+                "pseudo_family": "sg15_sz",
+            },
+            metadata={},
+            workflow_data={
+                "abacus": {
+                    "supercell_matrix": [2, 2, 2],
+                    "defect": {
+                        "type": "vacancy", "site_index": 0,
+                        "element": "U", "label": "vac_U_0",
+                    },
+                    "wf_parameters": {"mode": "scf"},
+                }
+            },
+            extra_codes={},
+        )
+        inputs = adapter._build_workchain_inputs(_bcc_uranium())
+        assert "relax" not in inputs
+
+    def test_abacus_options_reach_the_workchain_port(
+        self, aiida_profile, aiida_localhost
+    ):
+        """Scheduler options also travel as a REGULAR ``options`` input.
+
+        ``base.abacus.metadata.options`` sits inside the WorkChain's dynamic
+        ``base`` namespace, which AiiDA neither stores as an input link nor
+        in ``metadata_inputs`` — ``get_builder_restart()`` drops it, so a
+        resubmission would send its children out with AiiDA defaults (1 MPI
+        rank, no partition → sbatch "No partition specified"). The adapter
+        therefore repeats them on the round-trippable ``options`` port.
+        """
+        from aiida import orm
+
+        from aiida_uranium_workflow.workflows.defects.abacus import (
+            AbacusDefectsWorkChain,
+        )
+
+        computer = aiida_localhost
+        orm.InstalledCode(
+            label="defects_options_port",
+            computer=computer,
+            filepath_executable="/bin/true",
+        ).store()
+        options = {
+            "queue_name": "d2_ys",
+            "max_wallclock_seconds": 86400,
+            "resources": {
+                "num_machines": 1,
+                "num_mpiprocs_per_machine": 56,
+            },
+        }
+        adapter = AbacusDefectsAdapter(
+            code_label=f"defects_options_port@{computer.label}",
+            software_params={
+                "parameters": {"input": {"calculation": "scf"}},
+                "kpoints_mesh": [4, 4, 4],
+                "pseudo_family": "sg15_sz",
+            },
+            metadata={"options": options},
+            workflow_data={
+                "abacus": {
+                    "supercell_matrix": [2, 2, 2],
+                    "defect": {
+                        "type": "vacancy", "site_index": 0,
+                        "element": "U", "label": "vac_U_0",
+                    },
+                    "wf_parameters": {"mode": "scf"},
+                }
+            },
+            extra_codes={},
+        )
+        inputs = adapter._build_workchain_inputs(_bcc_uranium())
+        assert inputs["options"].get_dict()["queue_name"] == "d2_ys"
+        # the old path is kept as well (backwards compatibility)
+        assert (
+            inputs["base"]["abacus"]["metadata"]["options"]["queue_name"]
+            == "d2_ys"
+        )
+        err = AbacusDefectsWorkChain.spec().inputs.validate(inputs)
+        assert err is None, f"spec validation failed: {err}"
+
     def test_fleur_inputs(self, aiida_profile, aiida_localhost):
         from aiida import orm
         from aiida.plugins import WorkflowFactory
@@ -225,6 +468,141 @@ class TestReport:
         assert "formation energy | -3.750000 eV" in md
         assert "formula | E_defect − E_host × N_defect/N_host" in md
         assert "vacancy" in md
+
+    def test_generate_report_vasp(self):
+        """A VASP defect WorkChain renders the same report as ABACUS.
+
+        ``VaspDefectsWorkChain`` and ``AbacusDefectsWorkChain`` share
+        ``DefectsWorkChainBase``, so ``output_parameters`` has the same
+        layout (cells / force metrics / per-leg modes) and only the
+        workflow-type line in the header differs. The VASP run also fills
+        the per-leg SCF step counts (from ``run_status``).
+        """
+        md = generate_report(
+            {
+                "defect": {"type": "vacancy", "label": "vac_U_0"},
+                "mode": "relax",
+                "host_mode": "scf",
+                "defect_mode": "relax",
+                "status": "complete",
+                "n_cells": 2,
+                "n_cells_requested": 2,
+                "n_cells_failed": 0,
+                "failures": [],
+                "cells": [
+                    {
+                        "label": "diag2-1-1",
+                        "matrix": [2, 1, 1],
+                        "host_natoms": 8,
+                        "defect_natoms": 7,
+                        "host_energy_ev": -89.11243462,
+                        "defect_energy_ev": -75.77187723,
+                        "formation_energy_ev": 2.2015030625,
+                        "final_max_force_ev_perA": 0.00918355,
+                        "force_cutoff_ev_perA": 0.1,
+                        "force_check_passed": True,
+                        "scf_steps_host": 12,
+                        "scf_steps_defect": 21,
+                        "time_host_s": 915.927,
+                        "time_defect_s": 1638.033,
+                    },
+                    {
+                        "label": "diag4-2-2",
+                        "matrix": [4, 2, 2],
+                        "host_natoms": 64,
+                        "defect_natoms": 63,
+                        "host_energy_ev": -712.96442484,
+                        "defect_energy_ev": -699.80938659,
+                        "formation_energy_ev": 2.014969111875,
+                        "final_max_force_ev_perA": 0.077594676459319,
+                        "force_cutoff_ev_perA": 0.1,
+                        "force_check_passed": True,
+                        "scf_steps_host": 14,
+                        "scf_steps_defect": 30,
+                        "time_host_s": 1929.508,
+                        "time_defect_s": 4531.214,
+                    },
+                ],
+            },
+            575530,
+            "vasp",
+        )
+        assert "**Workflow Type**: VASP" in md
+        assert "| mode | relax |" in md
+        # the host leg runs an SCF even in relax mode
+        assert "| host mode | scf |" in md
+        assert "Supercell convergence (2 cells)" in md
+        assert "| diag2-1-1 |" in md and "| diag4-2-2 |" in md
+        assert "2.2015" in md and "2.0150" in md
+        # per-leg SCF steps and times are rendered (VASP run_status)
+        assert "| 916 | 1638 | 12 | 21 |" in md
+
+    def test_runtime_metrics_backfilled_from_child_nodes(self, monkeypatch):
+        """Cells stored without steps/time get them from the child pks.
+
+        Runs older than the VASP ``run_status`` support keep
+        ``scf_steps_* = None`` in ``output_parameters`` (the WorkChain
+        wrote the column at run time). The child pks are stored, so the
+        report re-derives the runtime columns from the nodes — without
+        touching the stored Dict.
+        """
+        import aiida.orm
+
+        from aiida_uranium_workflow.utils import parsers
+
+        monkeypatch.setattr(aiida.orm, "load_node", lambda pk: f"node-{pk}")
+
+        steps_by_node = {"node-10": 12, "node-11": 21, "node-12": 14, "node-13": 36}
+
+        def _fake_summary(node, backend):
+            assert backend == "vasp"
+            steps = steps_by_node[node]
+            return {"time_s": 100.0 * steps, "scf_steps": steps, "energy_ev": 0.0, "natoms": None}
+
+        monkeypatch.setattr(parsers, "fetch_summary", _fake_summary)
+
+        params = {
+            "defect": {"type": "vacancy", "label": "vac_U_0"},
+            "mode": "relax",
+            "cells": [
+                {
+                    "label": "diag2-1-1",
+                    "matrix": [2, 1, 1],
+                    "host_natoms": 8,
+                    "defect_natoms": 7,
+                    "host_energy_ev": -89.0,
+                    "defect_energy_ev": -75.0,
+                    "formation_energy_ev": 2.0,
+                    "time_host_s": None,
+                    "time_defect_s": None,
+                    "scf_steps_host": None,
+                    "scf_steps_defect": None,
+                    "host_pk": 10,
+                    "defect_pk": 11,
+                },
+                {
+                    "label": "diag4-2-2",
+                    "matrix": [4, 2, 2],
+                    "host_natoms": 64,
+                    "defect_natoms": 63,
+                    "host_energy_ev": -712.0,
+                    "defect_energy_ev": -699.0,
+                    "formation_energy_ev": 2.0,
+                    "time_host_s": None,
+                    "time_defect_s": None,
+                    "scf_steps_host": None,
+                    "scf_steps_defect": None,
+                    "host_pk": 12,
+                    "defect_pk": 13,
+                },
+            ],
+        }
+        md = generate_report(params, 42, "vasp", workchain_node=object())
+        assert "| 1200 | 2100 | 12 | 21 |" in md
+        assert "| 1400 | 3600 | 14 | 36 |" in md
+        # the caller's dict (and hence the stored ``output_parameters``)
+        # is not mutated by the report
+        assert params["cells"][0]["scf_steps_host"] is None
 
 
 class TestSupercellMatrixSpec:
@@ -434,7 +812,319 @@ class TestRuntimeColumns:
             }
         )
         header = table.splitlines()[0]
-        for col in ("t_host (s)", "t_defect (s)", "steps host", "steps defect"):
+        for col in (
+            "t_host (s)", "t_defect (s)", "steps host", "steps defect",
+            "scf_thr host", "scf_thr defect",
+        ):
             assert col in header
         assert "| 745 | 759 | 11 | 60 |" in table
-        assert table.count("| — | — | — | — |") == 1
+        # legacy row: time/steps/scf_thr/verification columns are all dashes
+        legacy = [ln for ln in table.splitlines() if ln.startswith("| 2x2x2 |")][0]
+        assert legacy.rstrip().endswith(
+            "| — | — | — | — | — | — | — | — |"
+        )
+
+
+class TestScfThrColumns:
+    """The per-cell report shows the effective scf_thr of both legs."""
+
+    def test_scf_thr_host_and_defect(self):
+        from aiida_uranium_workflow.utils.report.defects import generate_cells_table
+
+        table = generate_cells_table(
+            {
+                "cells": [
+                    {
+                        "label": "6x6x6",
+                        "matrix": [6, 6, 6],
+                        "kpoints_mesh": [2, 2, 2],
+                        "host_natoms": 432,
+                        "defect_natoms": 431,
+                        "host_energy_ev": -1.0,
+                        "defect_energy_ev": -2.0,
+                        "formation_energy_ev": 0.5,
+                        "scf_thr_host": 4.32e-4,
+                        "scf_thr_defect": 4.31e-4,
+                    },
+                ]
+            }
+        )
+        assert "| scf_thr host | scf_thr defect |" in table
+        # scientific rendering, one value per leg
+        assert "4.32e-04" in table
+        assert "4.31e-04" in table
+
+    def test_missing_scf_thr_renders_dash(self):
+        """Runs from before the switch (no scf_thr in the stored dict)."""
+        from aiida_uranium_workflow.utils.report.defects import generate_cells_table
+
+        table = generate_cells_table(
+            {
+                "cells": [
+                    {
+                        "label": "2x2x2",
+                        "matrix": [2, 2, 2],
+                        "host_natoms": 16,
+                        "defect_natoms": 15,
+                        "host_energy_ev": -1.0,
+                        "defect_energy_ev": -2.0,
+                        "formation_energy_ev": 0.5,
+                    },
+                ]
+            }
+        )
+        row = table.splitlines()[-1]
+        assert row.endswith("| — | — |")
+
+
+class TestHostModeRow:
+    """The summary table shows the host mode only when it differs."""
+
+    def _summary(self, mode, host_mode):
+        from aiida_uranium_workflow.utils.report.defects import (
+            generate_summary_table,
+        )
+
+        return generate_summary_table(
+            {
+                "mode": mode,
+                "host_mode": host_mode,
+                "defect_mode": mode,
+                "status": "complete",
+                "n_cells": 1,
+                "n_cells_requested": 1,
+                "defect": {"type": "vacancy", "label": "vac_U_0"},
+                "host_natoms": 128,
+                "defect_natoms": 127,
+                "formation_energy_ev": 2.0,
+            }
+        )
+
+    def test_row_shown_for_relax_with_scf_host(self):
+        table = self._summary("relax", "scf")
+        assert "| mode | relax |" in table
+        assert "| host mode | scf |" in table
+
+    def test_row_hidden_when_legs_agree(self):
+        table = self._summary("scf", "scf")
+        assert "| mode | scf |" in table
+        assert "host mode" not in table
+
+
+class TestForceVerificationColumns:
+    """``verify_forces`` results in the per-cell table."""
+
+    def test_force_columns(self):
+        from aiida_uranium_workflow.utils.report.defects import generate_cells_table
+
+        table = generate_cells_table(
+            {
+                "cells": [
+                    {
+                        "label": "4x4x4", "matrix": [4, 4, 4],
+                        "host_natoms": 128, "defect_natoms": 127,
+                        "host_energy_ev": -1.0, "defect_energy_ev": -2.0,
+                        "formation_energy_ev": 0.5,
+                        "final_max_force_ev_perA": 0.21,
+                        "force_cutoff_ev_perA": 0.05,
+                        "force_check_passed": False,
+                    },
+                    {
+                        "label": "2x2x2", "matrix": [2, 2, 2],
+                        "host_natoms": 16, "defect_natoms": 15,
+                        "host_energy_ev": -1.0, "defect_energy_ev": -2.0,
+                        "formation_energy_ev": 0.5,
+                        "final_max_force_ev_perA": 0.02,
+                        "force_cutoff_ev_perA": 0.05,
+                        "force_check_passed": True,
+                    },
+                    {  # no verification requested → dashes
+                        "label": "3x3x3", "matrix": [3, 3, 3],
+                        "host_natoms": 54, "defect_natoms": 53,
+                        "host_energy_ev": -1.0, "defect_energy_ev": -2.0,
+                        "formation_energy_ev": 0.5,
+                    },
+                ]
+            }
+        )
+        header = table.splitlines()[0]
+        assert "max|F| norm final (eV/Å)" in header
+        assert "max|F| comp final (eV/Å)" in header
+        assert "relax force_cutoff (eV/Å)" in header
+        rows = {ln.split("|")[1].strip(): ln for ln in table.splitlines()[2:]}
+        assert "0.210 ⚠" in rows["4x4x4"]      # above the cutoff
+        assert "0.020" in rows["2x2x2"]        # below the cutoff
+        assert "⚠" not in rows["2x2x2"]
+        assert rows["3x3x3"].rstrip().endswith("| — | — |")
+
+
+class TestVaspDefectsAdapter:
+    """The VASP defect adapter → ``uranium.defects.vasp`` inputs."""
+
+    @staticmethod
+    def _code(computer, label):
+        from aiida import orm
+
+        orm.InstalledCode(
+            label=label, computer=computer, filepath_executable="/bin/true"
+        ).store()
+        return f"{label}@{computer.label}"
+
+    def _preset(self):
+        return {
+            "parameters": {"incar": {"encut": 400, "ediff": "1e-6"}},
+            "potential_family": "PBE",
+            "potential_mapping": {"U": "U"},
+            "kpoints_mesh": [4, 4, 4],
+        }
+
+    def _protocol(self, **overrides):
+        block = {
+            "supercell_matrix": [2, 2, 2],
+            "defect": {
+                "type": "vacancy",
+                "site_index": 0,
+                "element": "U",
+                "label": "vac_U_0",
+            },
+            "wf_parameters": {"mode": "relax"},
+            "relax_settings": {"force_cutoff": 0.05, "selective_relax_radius": 3},
+            "relax": {
+                "parameters": {"encut": 300},
+                "kpoints_mesh": [2, 2, 2],
+                "verify_forces": True,
+            },
+        }
+        block.update(overrides)
+        return {"vasp": block}
+
+    def _adapter(self, computer, name="defects_vasp"):
+        from aiida import orm
+
+        from aiida_uranium_workflow.input_builders.defects.vasp import (
+            VaspDefectsAdapter,
+        )
+
+        orm.InstalledCode(
+            label=name, computer=computer, filepath_executable="/bin/true"
+        ).store()
+        return VaspDefectsAdapter(
+            code_label=f"{name}@{computer.label}",
+            software_params=self._preset(),
+            metadata={"options": {"resources": {"num_machines": 1}}},
+            workflow_data=self._protocol(),
+            extra_codes={},
+        )
+
+    def test_builds_workchain_inputs(self, aiida_profile, aiida_localhost):
+        from aiida_uranium_workflow.workflows.defects.vasp import (
+            VaspDefectsWorkChain,
+        )
+
+        adapter = self._adapter(aiida_localhost)
+        inputs = adapter._build_workchain_inputs(_bcc_uranium())
+
+        vasp = inputs["base"]["vasp"]
+        assert vasp["parameters"].get_dict()["incar"]["encut"] == 400
+        assert vasp["potential_family"].value == "PBE"
+        assert vasp["kpoints"].get_kpoints_mesh()[0] == [4, 4, 4]
+        assert "calc" in vasp  # scheduler options
+        assert inputs["relax"].get_dict()["verify_forces"] is True
+        assert inputs["relax_settings"].get_dict()["force_cutoff"] == pytest.approx(0.05)
+
+        err = VaspDefectsWorkChain.spec().inputs.validate(inputs)
+        assert err is None, f"spec validation failed: {err}"
+
+    def test_without_relax_block(self, aiida_profile, aiida_localhost):
+        adapter = self._adapter(aiida_localhost, name="defects_vasp_norela")
+        adapter.workflow_data = self._protocol(relax=None)
+        inputs = adapter._build_workchain_inputs(_bcc_uranium())
+        assert "relax" not in inputs
+
+    def test_protocol_parser_includes_vasp(self):
+        out = parse_defects_protocol({"vasp": {"defect": {"type": "vacancy"}}})
+        assert out["vasp"]["defect"]["type"] == "vacancy"
+
+    def test_shared_block_reaches_the_adapter(self, aiida_profile, aiida_localhost):
+        """End to end: shared keys + per-backend keys → WorkChain inputs."""
+        from aiida_uranium_workflow.input_builders.defects.vasp import (
+            VaspDefectsAdapter,
+        )
+
+        proto = {
+            "shared": {
+                "supercell_matrix": [2, 2, 2],
+                "defect": {"type": "vacancy", "site_index": 0, "element": "U",
+                           "label": "vac_U_0"},
+                "wf_parameters": {"mode": "relax"},
+                "relax": {"verify_forces": True, "kpoints_mesh": [2, 2, 2]},
+            },
+            "vasp": {"relax": {"parameters": {"encut": 300}}},
+        }
+        workflow_data = parse_defects_protocol(proto)
+        adapter = VaspDefectsAdapter(
+            code_label=self._code(aiida_localhost, "defects_vasp_shared"),
+            software_params={
+                "parameters": {"incar": {"encut": 400}},
+                "potential_family": "PBE",
+                "potential_mapping": {"U": "U"},
+                "kpoints_mesh": [4, 4, 4],
+            },
+            metadata={},
+            workflow_data=workflow_data,
+            extra_codes={},
+        )
+        inputs = adapter._build_workchain_inputs(_bcc_uranium())
+        assert inputs["supercell_matrix"].get_list() == [2, 2, 2]
+        assert inputs["wf_parameters"].get_dict() == {"mode": "relax"}
+        assert inputs["relax"].get_dict() == {
+            "verify_forces": True,
+            "kpoints_mesh": [2, 2, 2],
+            "parameters": {"encut": 300},
+        }
+
+
+class TestChildSchedulerOptions:
+    """Child scheduler options: merge order + fail-fast partition guard."""
+
+    def test_port_options_win_over_base_metadata(self):
+        from aiida_uranium_workflow.workflows.defects.abacus import (
+            merge_child_options,
+        )
+
+        merged = merge_child_options(
+            {"queue_name": "a", "max_wallclock_seconds": 7200},
+            {"queue_name": "b"},
+        )
+        assert merged == {"queue_name": "b", "max_wallclock_seconds": 7200}
+        assert merge_child_options(None, None) == {}
+        assert merge_child_options({"queue_name": "a"}, None) == {"queue_name": "a"}
+
+    def test_missing_partition_raises_for_scheduler_computers(self):
+        from aiida_uranium_workflow.workflows.defects.abacus import (
+            require_partition,
+        )
+
+        class _Computer:
+            scheduler_type = "core.slurm"
+
+        class _Code:
+            computer = _Computer()
+
+        with pytest.raises(ValueError, match="no scheduler partition"):
+            require_partition({}, _Code(), "host")
+        # a queue satisfies the check
+        require_partition({"queue_name": "d2_ys"}, _Code(), "host")
+
+    def test_direct_computer_needs_no_partition(self):
+        from aiida_uranium_workflow.workflows.defects.abacus import (
+            require_partition,
+        )
+
+        class _Computer:
+            scheduler_type = "core.direct"
+
+        class _Code:
+            computer = _Computer()
+
+        require_partition({}, _Code(), "host")  # no raise

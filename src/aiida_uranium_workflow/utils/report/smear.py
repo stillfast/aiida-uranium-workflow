@@ -78,12 +78,20 @@ def generate_status_table(
 def generate_energy_table(
     total_energy: Dict[str, Any], sigma_unit: str = "ev"
 ) -> str:
-    """Render the total-energy table on the ``smear`` × ``sigma`` grid."""
+    """Render the total-energy table on the ``smear`` × ``sigma`` grid.
+
+    The energies are always in **eV**: both backends' parsers normalise to
+    eV (ABACUS prints ``E_KohnSham`` in Ry in its log but stores the eV
+    column, VASP's XML is eV). ``sigma_unit`` therefore only labels the
+    sigma axis and must not leak into this header — it used to render
+    ``total_energy [Ry]`` above eV numbers on an ABACUS sweep.
+    """
+    _ = sigma_unit  # kept for signature compatibility; never a unit of energy
     return render_2d_grid(
         total_energy,
         SMEAR_AXES,
         row_header=ROW_HEADER,
-        col_header=f"total_energy [{_unit_label(sigma_unit)}]",
+        col_header="total_energy [eV]",
         cell_format=lambda v: format_scalar(v, fmt="%.6f"),
         empty_placeholder="—",
     )
@@ -297,7 +305,7 @@ def generate_report(output_params: Dict[str, Any], pk: int, workflow_type: str) 
 
     if "total_energy" in output_params and output_params["total_energy"]:
         report_lines += [
-            f"## Total Energy [{_unit_label(sigma_unit)}]",
+            "## Total Energy [eV]",
             "",
             generate_energy_table(
                 output_params["total_energy"], sigma_unit=sigma_unit

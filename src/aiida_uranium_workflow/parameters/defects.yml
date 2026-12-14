@@ -1,6 +1,16 @@
 # Defect workflow protocol — per-backend layout (same as magmom.yml).
 # Each preset carries the defect-formation-energy settings:
 #
+#   shared              — OPTIONAL: keys merged into EVERY backend block of
+#                         the preset (deep merge, the backend block wins).
+#                         Put here what does not depend on the code —
+#                         supercell_matrix / supercell_cells / defect /
+#                         wf_parameters / the backend-agnostic part of
+#                         relax_settings and of the ``relax`` block — so a
+#                         preset that runs on ABACUS + VASP does not repeat
+#                         them twice. A preset with ``shared`` and no
+#                         backend block applies to all backends.
+#
 #   supercell_matrix    — one supercell (diagonal [2,2,2] or a full 3x3
 #                         matrix); omit to use the input structure as the
 #                         host cell
@@ -53,11 +63,29 @@
 #   wf_parameters       — {'mode': 'relax'|'scf'}: 'relax' optimizes atomic
 #                         positions only (the cell stays fixed), 'scf' runs
 #                         a plain fixed-lattice SCF.
+#                         NOTE: in 'relax' mode only the DEFECT cell is
+#                         relaxed. The perfect host supercell has no force
+#                         to relax, so it always runs a plain SCF — that
+#                         removes one relax chain per cell and stops the CG
+#                         line search from chasing the residual
+#                         symmetry-breaking force noise (measured on α-U: a
+#                         "perfect" 256-atom cell still shows max|F| ≈
+#                         0.5 eV/Å, which CG amplified to 43-70 eV/Å). The
+#                         report then shows "host mode: scf".
 #   formation energy     — E_f = E_defect − E_host × (N_defect / N_host)
 #                         (no chemical potentials needed).
 #   relax_settings      — force-convergence settings for the relax modes
 #                         (both backends), matching the relax workflow
 #                         protocol (parameters/relax.yml):
+#                           selective_relax_radius: Å (optional, ABACUS) —
+#                             only atoms within this distance of the defect
+#                             site are relaxed; every atom outside stays
+#                             fixed (STRU ``m 0 0 0``). 0 / omitted = relax
+#                             all atoms. Useful for large supercells where
+#                             the far atoms should not drift; note the SCF
+#                             cost is unchanged (the basis still spans the
+#                             whole cell), so this saves ionic steps, not
+#                             each SCF.
 #                           abacus: force_cutoff 0.05 eV/Å (force_thr_ev)
 #                                   (+ optional RelaxOptions overrides)
 #                           fleur:  force_criterion 0.00097 Ha/bohr
@@ -65,6 +93,82 @@
 #                                   + change_mixing_criterion / relax_iter
 #                         Defaults (ABACUS): relax_type='positions' (atoms
 #                         only, cell fixed), force_cutoff 0.05 eV/Å.
+#   --- VASP backend ---
+#   The ``vasp:`` block takes the same keys as ``abacus:`` except for the
+#   backend-specific ones: the SCF base comes from
+#   ``parameters/vasp/scf.yml`` (parameters.incar / potential_family /
+#   potential_mapping / kpoints_spacing), and ``relax_settings`` is a
+#   ``vasp.relax`` RelaxOptions dict (positions-only by default; ABACUS-style
+#   keys are translated: max_ionic_steps → steps, relax_method → algo;
+#   selective_relax_radius → dynamics.positions_dof). A ``relax:`` block is
+#   supported with the same semantics as ABACUS (relax with the cheap
+#   parameters, then a final static with the untouched preset), and
+#   ``verify_forces`` / ``verify_stress`` report the max force / stress of
+#   that static (VASP always writes them).
+#   Note: ``vasp.relax`` skips its own final single-point for a
+#   positions-only relaxation, so the final static is run by the uranium
+#   WorkChain (``VaspDefectRelaxWorkChain``) — without the block the defect
+#   energy comes from the relax run itself.
+#   relax               — optional (ABACUS only, relax mode only): SCF
+#                         parameters for the RELAX leg, i.e. the cheap run
+#                         that only has to converge the FORCES. The defect
+#                         leg then becomes relax → final SCF, where the
+#                         final SCF uses the untouched preset — exactly the
+#                         parameters the host SCF runs with. That is the
+#                         point: the two energies entering E_f must be
+#                         computed on the same footing, so it is cheaper to
+#                         loosen the *relax* than to tighten the final SCF.
+#                         Keys:
+#                           parameters:       dict merged over the shared
+#                                             scf.yml preset for the relax
+#                                             run only (e.g. scf_thr,
+#                                             scf_nmax, mixing_*, ecutwfc);
+#                                             ``calculation`` stays 'relax'
+#                           kpoints_mesh:     [n1, n2, n3] for the relax
+#                                             run (default: inherited from
+#                                             the protocol / preset)
+#                           kpoints_distance: 1/Å alternative to the mesh
+#                           verify_forces:    true → add ``cal_force 1`` to
+#                                             the final SCF and check its
+#                                             max|F| against
+#                                             relax_settings.force_cutoff;
+#                                             the report shows the number
+#                                             (⚠ when it exceeds the cutoff)
+#                           verify_stress:    same for ``cal_stress 1`` vs
+#                                             relax_settings.stress_cutoff
+#                                             (kBar)
+#                         ``verify_*`` exist because the relax criterion is
+#                         only checked on the RELAX run's forces: with a
+#                         coarse relax mesh and a fine final-SCF mesh the
+#                         geometry may not satisfy force_cutoff under the
+#                         production settings — and a static SCF does not
+#                         compute forces unless asked.
+#                         Omitting the block = one relax run with the preset
+#                         parameters and NO final SCF (previous behaviour).
+#                         In ``mode: scf`` the block is ignored with a
+#                         warning. ``relax_settings`` (force_cutoff /
+#                         relax_method / selective_relax_radius) is a
+#                         different thing — it controls the relaxation
+#                         algorithm, not the SCF inside it.
+#   scf_thr_per_atom    — optional, ABACUS only: opt-in atom-count scaling#   scf_thr_per_atom    — optional, ABACUS only: opt-in atom-count scaling
+#                         of the SCF density threshold
+#                             scf_thr = scf_thr_per_atom × N_atom
+#                         with **no** floor or cap. Rationale: what matters
+#                         for E_f is the *per-atom* density error, while
+#                         E_f = N·Δε multiplies whatever the host and defect
+#                         fail to cancel — so a large cell may run a looser
+#                         criterion without moving E_f, instead of burning
+#                         250 steps chasing 1e-6. Typical value 1e-6:
+#                             16 atoms → 1.6e-5    128 → 1.3e-4
+#                            250 atoms → 2.5e-4    432 → 4.3e-4
+#                           1024 atoms → 1.0e-3
+#                         Omitted (default) = the ``scf.yml`` preset's
+#                         ``scf_thr`` is used unchanged. An explicit
+#                         per-cell ``scf_thr`` in ``supercell_cells`` still
+#                         wins over the formula. Applied to both host and
+#                         defect (N and N−1 atoms) and to both ``scf`` and
+#                         ``relax`` modes. Reported per cell as
+#                         "scf_thr host / scf_thr defect".
 #
 # The per-backend SCF base lives in ``parameters/<backend>/scf.yml``
 # (shared with banddos / elastic / relax).
@@ -105,7 +209,12 @@ test:
       mode: relax
 
 test_relax:
-  abacus:
+  # Keys that do NOT depend on the backend live in ``shared`` and are
+  # deep-merged into every backend block below (the backend block wins on
+  # conflicts). What stays per backend is only what is genuinely
+  # backend-specific: the SCF parameters (ABACUS INPUT keys vs VASP INCAR
+  # tags) and, for FLEUR, the force criterion unit (Ha/bohr).
+  shared:
     supercell_matrix: [2, 2, 2]
     defect:
       type: vacancy
@@ -114,19 +223,27 @@ test_relax:
       label: vac_U_0
     wf_parameters:
       mode: relax
+  abacus:
     relax_settings:
-      force_cutoff: 0.05       # eV/Å (force_thr_ev)
+      relax_method: bfgs     # cg | bfgs (cg was unstable on the 63-atom cell)
+      force_cutoff: 0.05     # eV/Å (force_thr_ev)
+      selective_relax_radius: 3.0
+    relax:                   # same semantics as the VASP block below
+      parameters: {scf_thr: 1e-4, scf_nmax: 250}
+      kpoints_mesh: [2, 2, 2]
+      verify_forces: true
+  vasp:
+    relax_settings:
+      force_cutoff: 0.05     # eV/Å (vasp.relax RelaxOptions)
+      steps: 60
+      selective_relax_radius: 3.0
+    relax:                   # cheap relax (encut 300) + production static
+      parameters: {encut: 300}
+      kpoints_mesh: [2, 2, 2]
+      verify_forces: true
   fleur:
-    supercell_matrix: [2, 2, 2]
-    defect:
-      type: interstitial
-      element: U
-      position: [0.25, 0.25, 0.25]
-      label: int_U
-    wf_parameters:
-      mode: relax
     relax_settings:
-      force_criterion: 0.00097      # Ha/bohr ≈ 0.05 eV/Å
+      force_criterion: 0.00097        # Ha/bohr ≈ 0.05 eV/Å
       change_mixing_criterion: 0.005  # below the residual force (~0.008) so relax iterates to force_criterion instead of stopping with exit 354
       relax_iter: 5
 
@@ -166,6 +283,17 @@ vacancy_relax:
       mode: relax
     relax_settings:
       force_cutoff: 0.05       # eV/Å (force_thr_ev)
+      # Selective relaxation (ABACUS): only atoms within this radius (Å) of
+      # the defect site are free to move, all others are fixed. Uncomment
+      # and set to e.g. 8.0; omitted / 0 = relax every atom.
+      # selective_relax_radius: 8.0
+    # Optional cheap SCF for the relax leg (see the header): converge the
+    # forces with a coarse mesh, then a final SCF with the preset — the
+    # same parameters the host SCF uses.
+    # relax:
+    #   parameters: {scf_thr: 1e-4, scf_nmax: 250}
+    #   kpoints_mesh: [2, 2, 2]
+    #   verify_forces: true
   fleur:
     supercell_matrix: [2, 2, 2]
     defect:
@@ -212,6 +340,10 @@ interstitial_relax:
       mode: relax
     relax_settings:
       force_cutoff: 0.05       # eV/Å (force_thr_ev)
+      # Selective relaxation (ABACUS): only atoms within this radius (Å) of
+      # the defect site are free to move, all others are fixed. Uncomment
+      # and set to e.g. 8.0; omitted / 0 = relax every atom.
+      # selective_relax_radius: 8.0
   fleur:
     supercell_matrix: [2, 2, 2]
     defect:
@@ -251,14 +383,18 @@ vacancy_scan:
 
 vacancy_nums:
   abacus:
+    # Gamma-only convergence ladder (2x2x2 .. 6x6x6). Mixing comes from the
+    # ``lcao_nums`` SCF preset (broyden/0.2 + Kerker 1.5 / ndim 24, measured
+    # 3.7x faster than gg0 1.0 with the same final energy); do not override
+    # mixing per cell here. Gamma sampling is kept on purpose: the E_f error
+    # decays with the cell size, and the whole ladder must share one setup to
+    # be comparable.
     supercell_matrices:
-      - {matrix: [2, 2, 2], mixing_ndim: 8}
-      - {matrix: [3, 3, 3], mixing_ndim: 8}
-      - {matrix: [4, 4, 4], mixing_ndim: 12}
-      - {matrix: [5, 5, 5], mixing_ndim: 16}
-      - {matrix: [6, 6, 6], mixing_ndim: 24}
-      - {matrix: [7, 7, 7], mixing_ndim: 24}
-      - {matrix: [8, 8, 8], mixing_ndim: 24}
+      - {matrix: [2, 2, 2]}
+      - {matrix: [3, 3, 3]}
+      - {matrix: [4, 4, 4]}
+      - {matrix: [5, 5, 5]}
+      - {matrix: [6, 6, 6]}
     defect:
       type: vacancy
       site_index: 0
@@ -266,6 +402,29 @@ vacancy_nums:
       label: vac_U_0
     wf_parameters:
       mode: scf
+    # Optional: scf_thr = 1e-6 × N_atom per cell (see the header) —
+    # 16 atoms → 1.6e-5, 432 atoms → 4.3e-4. Uncomment to trade a little
+    # density accuracy for a much shorter SCF on the large cells.
+    # scf_thr_per_atom: 1e-6
+
+vacancy_nums_relax:
+  abacus:
+    # Same Gamma-only ladder as ``vacancy_nums``, mode=relax: the atoms around
+    # the vacancy relax. Only meaningful for the tighter cells; the large
+    # cells mainly serve the SCF convergence study.
+    supercell_matrices:
+      - {matrix: [2, 2, 2]}
+      - {matrix: [3, 3, 3]}
+      - {matrix: [4, 4, 4]}
+      - {matrix: [5, 5, 5]}
+      - {matrix: [6, 6, 6]}
+    defect:
+      type: vacancy
+      site_index: 0
+      element: U
+      label: vac_U_0
+    wf_parameters:
+      mode: relax
 # ---------------------------------------------------------------------------
 # Supercell scan with an individual k-mesh per cell (ABACUS only): the
 # k-point DENSITY is kept roughly constant as the cell grows.

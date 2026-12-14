@@ -37,6 +37,7 @@ class VaspSmearWorkChain(WorkChain):
                 "parameters",
                 "potential_family",
                 "potential_mapping",
+                "ldau_mapping",
                 "calc",
             ],
         )

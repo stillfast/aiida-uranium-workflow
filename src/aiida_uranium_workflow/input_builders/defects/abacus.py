@@ -69,6 +69,13 @@ class AbacusDefectsAdapter(SoftwareAdapter):
                 dict=dict(proto.get("wf_parameters") or {"mode": "scf"})
             ),
         }
+        # Same options as a REGULAR input: ``base.abacus.metadata.options``
+        # is nested inside the WorkChain's dynamic ``base`` namespace, which
+        # AiiDA does not persist, so ``get_builder_restart()`` would silently
+        # drop the queue and a resubmitted WorkChain would send its children
+        # out with AiiDA's defaults (1 MPI rank, no partition).
+        if options:
+            inputs["options"] = orm.Dict(dict=dict(options))
         # Supercell matrices: a single matrix (legacy key) or a list for a
         # supercell-size scan (``supercell_matrices`` / a list under
         # ``supercell_matrix``). Normalised here so the WorkChain always
@@ -90,6 +97,27 @@ class AbacusDefectsAdapter(SoftwareAdapter):
             inputs["supercell_cells"] = orm.List(list=cells)
         if "relax_settings" in proto:
             inputs["relax_settings"] = orm.Dict(dict=dict(proto["relax_settings"]))
+        # Opt-in precision switch: scf_thr = k × N_atom per host/defect
+        # cell. Lives in the workflow protocol (parameters/defects.yml),
+        # NOT in the ABACUS preset — it is a workflow-level knob and must
+        # never leak into the ABACUS INPUT file as a keyword.
+        if proto.get("scf_thr_per_atom") is not None:
+            inputs["scf_thr_per_atom"] = orm.Float(
+                float(proto["scf_thr_per_atom"])
+            )
+        # Optional SCF-parameter override for the RELAX leg (relax mode
+        # only) — forwarded verbatim; the WorkChain merges it over the
+        # relax ``base.abacus.parameters.input`` and then adds a final SCF
+        # with the untouched preset (host-consistent energies).
+        if proto.get("relax"):
+            inputs["relax"] = orm.Dict(dict=dict(proto["relax"]))
+        # Optional seed for the defective cell: a pk / uuid of a stored
+        # StructureData. With the same parameters / k-points / scheduler
+        # options as the run that produced it, the relax leg becomes an
+        # AiiDA cache hit instead of a 30-40 h recomputation.
+        seed = proto.get("defect_structure")
+        if seed is not None:
+            inputs["defect_structure"] = orm.load_node(seed)
         return inputs
 
     def _prepare_workflow_inputs(self):

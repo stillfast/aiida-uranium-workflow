@@ -326,13 +326,19 @@ def test_per_cell_scf_override_rejected_for_fleur(aiida_profile_clean):
         )
 
 
-def test_child_max_iterations_defaults_to_zero(aiida_profile, aiida_localhost):
-    """Children get max_iterations=0 (no auto-restart) unless overridden.
+def test_child_max_iterations_defaults(aiida_profile, aiida_localhost):
+    """SCF legs get 2, the relax leg keeps 0, unless overridden.
 
-    The plugin's retry ladder (scf_nmax → mixing_beta) is counter-productive
-    once the per-cell SCF settings are tuned, and every retry re-runs the
-    whole supercell. ``abacus.base`` takes the port at the top level, while
-    ``abacus.relax`` exposes it as ``base.max_iterations``.
+    ``max_iterations`` counts *total* iterations, and ``BaseRestartWorkChain``
+    aborts once ``ctx.iteration >= max_iterations`` after a run — so ``2``
+    means "run once, allow one handler-triggered retry". That retry is what
+    lets ``aiida-abacus``'s ``302`` handler raise ``scf_nmax`` instead of
+    discarding the remedy (with ``0``/``1`` the remedy is thrown away).
+
+    The relax leg stays at 0: a retry there re-runs the whole relaxation, and
+    its dominant failure mode is a wall-time kill. ``abacus.base`` takes the
+    port at the top level, while ``abacus.relax`` exposes it as
+    ``base.max_iterations``.
     """
     from aiida.engine.utils import instantiate_process
     from aiida.manage.manager import get_manager
@@ -367,9 +373,9 @@ def test_child_max_iterations_defaults_to_zero(aiida_profile, aiida_localhost):
         )
         return proc._make_calc_inputs(structure, "host")
 
-    # scf mode → top-level port on abacus.base
-    assert _inputs("scf")["max_iterations"].value == 0
-    # relax mode → exposed base namespace on abacus.relax
+    # scf mode → top-level port on abacus.base: one automatic retry
+    assert _inputs("scf")["max_iterations"].value == 2
+    # relax mode → exposed base namespace on abacus.relax: no automatic retry
     assert _inputs("relax")["base"]["max_iterations"].value == 0
 
     # …and an explicit workflow input overrides it in both modes
@@ -534,3 +540,526 @@ def test_per_cell_kpoints_applied_to_child(aiida_profile_clean):
     assert inputs1["kpoints"].get_kpoints_mesh()[0] == [5, 5, 5]
     # the cell k-mesh overrides the base k-points
     assert inputs1["kpoints"].uuid != process.inputs.base.kpoints.uuid
+
+
+# ---------------------------------------------------------------------------
+# scf_thr = k × N_atom (opt-in precision switch)
+# ---------------------------------------------------------------------------
+
+
+def _instantiate_thr(mode="scf", *, per_atom=None, cells=None, scf_thr="1e-4"):
+    """Instantiate the ABACUS defect WorkChain with a fake single-cell base."""
+    kwargs = dict(
+        structure=_structure(),  # bcc-U conventional cell → 2 atoms
+        defect=orm.Dict(
+            dict={"type": "vacancy", "site_index": 0, "element": "U", "label": "v"}
+        ),
+        wf_parameters=orm.Dict(dict={"mode": mode}),
+        supercell_matrix=orm.List(list=[2, 2, 2]),
+        base={
+            "abacus": {
+                "code": orm.Str("code"),
+                "parameters": orm.Dict(
+                    dict={"input": {"calculation": "scf", "scf_thr": scf_thr}}
+                ),
+            },
+        },
+    )
+    if cells is not None:
+        kwargs.pop("supercell_matrix")
+        kwargs["supercell_cells"] = orm.List(list=cells)
+    if per_atom is not None:
+        kwargs["scf_thr_per_atom"] = orm.Float(per_atom)
+    return instantiate_process(get_manager().get_runner(), AbacusDefectsWorkChain, **kwargs)
+
+
+def _scf_inputs(inputs, mode="scf"):
+    """Pull the ABACUS ``input`` block out of either WorkChain layout."""
+    params = inputs["base"]["abacus"]["parameters"] if mode == "relax" else inputs["abacus"]["parameters"]
+    return params.get_dict()["input"]
+
+
+def test_scf_thr_switch_off_by_default(aiida_profile_clean):
+    """Without ``scf_thr_per_atom`` the preset's scf_thr is untouched."""
+    process = _instantiate_thr()
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    assert len(cell["host"].sites) == 8  # 2×2×2 of the 1-atom bcc primitive cell
+    host_in = _scf_inputs(process._make_calc_inputs(cell["host"], "host"))
+    def_in = _scf_inputs(process._make_calc_inputs(cell["defect"], "defect"))
+    assert host_in["scf_thr"] == "1e-4"
+    assert def_in["scf_thr"] == "1e-4"
+    # the report hook returns None → the report prints "—"
+    assert process._effective_scf_thr(8) is None
+
+
+def test_scf_thr_per_atom_scales_with_natoms(aiida_profile_clean):
+    """``scf_thr_per_atom = 1e-6`` gives 1e-6 × N_atom for host *and* defect.
+
+    The vacancy removes one atom, so host and defect must differ — that is
+    exactly what the report's two scf_thr columns show.
+    """
+    process = _instantiate_thr(per_atom=1e-6)
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    host_in = _scf_inputs(process._make_calc_inputs(cell["host"], "host"))
+    def_in = _scf_inputs(process._make_calc_inputs(cell["defect"], "defect"))
+    assert host_in["scf_thr"] == pytest.approx(8e-6)
+    assert def_in["scf_thr"] == pytest.approx(7e-6)
+    assert process._effective_scf_thr(len(cell["host"].sites)) == pytest.approx(8e-6)
+    assert process._effective_scf_thr(len(cell["defect"].sites)) == pytest.approx(7e-6)
+
+
+@pytest.mark.parametrize(
+    "natoms, expected",
+    [
+        (16, 1.6e-5),
+        (54, 5.4e-5),
+        (128, 1.28e-4),
+        (250, 2.5e-4),
+        (432, 4.32e-4),
+        (1024, 1.024e-3),
+    ],
+)
+def test_scf_thr_formula_across_cell_sizes(aiida_profile_clean, natoms, expected):
+    """``scf_thr = 1e-6 × N_atom`` across the cell sizes used in practice."""
+    process = _instantiate_thr(per_atom=1e-6)
+    assert process._effective_scf_thr(natoms) == pytest.approx(expected)
+
+
+def test_scf_thr_per_atom_respects_per_cell_override(aiida_profile_clean):
+    """An explicit per-cell ``scf_thr`` wins over the formula."""
+    process = _instantiate_thr(
+        per_atom=1e-6, cells=[{"matrix": [2, 2, 2], "scf_thr": 1e-7}]
+    )
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    host_in = _scf_inputs(
+        process._make_calc_inputs(cell["host"], "host", scf_overrides=cell["scf"])
+    )
+    assert host_in["scf_thr"] == pytest.approx(1e-7)
+    assert process._effective_scf_thr(len(cell["host"].sites), cell["scf"]) == pytest.approx(1e-7)
+
+
+def test_scf_thr_per_atom_applies_in_relax_mode(aiida_profile_clean):
+    """relax mode shares the same ABACUS ``input`` block → same scaling."""
+    process = _instantiate_thr(mode="relax", per_atom=1e-6)
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    inputs = process._make_calc_inputs(cell["host"], "host")
+    assert "base" in inputs  # abacus.relax layout
+    pinput = _scf_inputs(inputs, mode="relax")
+    assert pinput["scf_thr"] == pytest.approx(8e-6)
+    assert pinput["calculation"] == "relax"
+
+
+def test_scf_thr_per_atom_not_an_abacus_keyword(aiida_profile_clean):
+    """The switch is a WorkChain input — it must never reach the INPUT block."""
+    process = _instantiate_thr(per_atom=1e-6)
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    pinput = _scf_inputs(process._make_calc_inputs(cell["host"], "host"))
+    assert "scf_thr_per_atom" not in pinput
+    # and the shared preset node is not mutated
+    shared = process.inputs.base["abacus"]["parameters"].get_dict()["input"]
+    assert shared["scf_thr"] == "1e-4"
+
+
+# ---------------------------------------------------------------------------
+# host leg runs SCF even in relax mode (the perfect cell has nothing to relax)
+# ---------------------------------------------------------------------------
+
+
+def _relax_base(code="code"):
+    return {
+        "abacus": {
+            "code": orm.Str(code),
+            "parameters": orm.Dict(dict={"input": {"calculation": "scf"}}),
+        }
+    }
+
+
+def test_modes_host_is_scf_in_relax_mode(aiida_profile_clean):
+    """relax mode → host SCF + defect relax; scf mode → both SCF."""
+    from aiida.plugins import WorkflowFactory
+
+    relax = _instantiate(
+        aiida_profile_clean, AbacusDefectsWorkChain, mode="relax",
+        base=_relax_base(),
+    )
+    assert relax._modes() == ("scf", "relax")
+    assert relax._wc_cls("scf") is WorkflowFactory("abacus.base")
+    assert relax._wc_cls("relax") is WorkflowFactory("abacus.relax")
+    # no argument keeps the historical meaning (workflow-wide mode)
+    assert relax._wc_cls() is WorkflowFactory("abacus.relax")
+
+    scf = _instantiate(aiida_profile_clean, AbacusDefectsWorkChain, base=_relax_base())
+    assert scf._modes() == ("scf", "scf")
+    assert scf._wc_cls("scf") is WorkflowFactory("abacus.base")
+
+
+def test_host_calc_inputs_are_scf_in_relax_mode(aiida_profile_clean):
+    """The host child gets a plain SCF input block (no relax_settings)."""
+    process = _instantiate(
+        aiida_profile_clean, AbacusDefectsWorkChain, mode="relax",
+        base=_relax_base(),
+    )
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+
+    host_inputs = process._make_calc_inputs(
+        cell["host"], "host_host_cell", mode="scf"
+    )
+    assert "relax_settings" not in host_inputs
+    assert "structure" in host_inputs["abacus"]  # abacus.base layout
+    assert host_inputs["abacus"]["parameters"].get_dict()["input"]["calculation"] == "scf"
+
+    defect_inputs = process._make_calc_inputs(
+        cell["defect"], "defect_host_cell", mode="relax",
+        defect_center=None,
+    )
+    assert defect_inputs["base"]["abacus"]["parameters"].get_dict()["input"][
+        "calculation"
+    ] == "relax"
+    assert "relax_settings" in defect_inputs
+
+
+def test_gather_results_records_per_leg_mode(aiida_profile_clean):
+    """output_parameters carries host_mode/defect_mode for the report."""
+    process = _instantiate(
+        aiida_profile_clean, AbacusDefectsWorkChain, mode="relax",
+        base=_relax_base(),
+    )
+    process.generate_structures()
+    process.ctx.host_0_wc = _stub_abacus_child(-100.0)
+    process.ctx.defect_0_wc = _stub_abacus_child(-90.0)
+    assert process.gather_results() is None
+    out = process._outputs["output_parameters"].get_dict()
+    assert out["mode"] == "relax"
+    assert out["host_mode"] == "scf"
+    assert out["defect_mode"] == "relax"
+    assert out["cells"][0]["host_mode"] == "scf"
+    assert out["cells"][0]["defect_mode"] == "relax"
+
+
+def test_fleur_modes_host_is_scf_in_relax_mode(aiida_profile_clean):
+    """The same host-SCF rule applies to the FLEUR backend."""
+    from aiida.plugins import WorkflowFactory
+
+    process = _instantiate(
+        aiida_profile_clean, FleurDefectsWorkChain, mode="relax",
+        defect={
+            "type": "interstitial", "element": "U",
+            "position": [0.25, 0.25, 0.25], "label": "int_U",
+        },
+    )
+    assert process._modes() == ("scf", "relax")
+    assert process._wc_cls("scf") is WorkflowFactory("fleur.scf")
+    assert process._wc_cls("relax") is WorkflowFactory("fleur.relax")
+
+
+# ---------------------------------------------------------------------------
+# ``relax`` block: cheap SCF for the relax leg, host-consistent final SCF
+# ---------------------------------------------------------------------------
+
+
+def _instantiate_relax_block(relax_block, mode="relax", base=None, relax_settings=None):
+    from aiida.engine.utils import instantiate_process
+    from aiida.manage.manager import get_manager
+
+    kwargs = dict(
+        structure=_structure(),
+        defect=orm.Dict(
+            dict={"type": "vacancy", "site_index": 0, "element": "U", "label": "v"}
+        ),
+        wf_parameters=orm.Dict(dict={"mode": mode}),
+        supercell_matrix=orm.List(list=[2, 2, 2]),
+        base=base or _relax_base(),
+        relax=orm.Dict(dict=relax_block),
+    )
+    if relax_settings is not None:
+        kwargs["relax_settings"] = orm.Dict(dict=relax_settings)
+    return instantiate_process(
+        get_manager().get_runner(), AbacusDefectsWorkChain, **kwargs
+    )
+
+
+def _preset_base(scf_thr="1e-6", mesh=(4, 4, 4)):
+    """Base with a production-looking preset and a k-mesh."""
+    from aiida.plugins import DataFactory
+
+    kpoints = DataFactory("core.array.kpoints")()
+    kpoints.set_kpoints_mesh(list(mesh))
+    return {
+        "abacus": {
+            "code": orm.Str("code"),
+            "parameters": orm.Dict(
+                dict={"input": {"calculation": "scf", "scf_thr": scf_thr}}
+            ),
+        },
+        "kpoints": kpoints,
+    }
+
+
+def test_relax_block_absent_keeps_old_behaviour(aiida_profile_clean):
+    """Without the block: one relax run with the preset, no final SCF."""
+    process = _instantiate(
+        aiida_profile_clean, AbacusDefectsWorkChain, mode="relax",
+        base=_relax_base(),
+    )
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    inputs = process._make_calc_inputs(cell["defect"], "defect_cell", mode="relax")
+    assert "base_final_scf" not in inputs
+    relax = inputs["base"]["abacus"]["parameters"].get_dict()["input"]
+    assert relax["calculation"] == "relax"
+
+
+def test_relax_block_overrides_only_the_relax_leg(aiida_profile_clean):
+    """``relax.parameters`` cheapen the relax run; the final SCF keeps the preset."""
+    base = _preset_base(scf_thr="1e-6", mesh=(4, 4, 4))
+    process = _instantiate_relax_block(
+        {"parameters": {"scf_thr": "1e-4", "scf_nmax": 250}}, base=base
+    )
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    inputs = process._make_calc_inputs(cell["defect"], "defect_cell", mode="relax")
+
+    assert "base_final_scf" in inputs
+    relax = inputs["base"]["abacus"]["parameters"].get_dict()["input"]
+    final = inputs["base_final_scf"]["abacus"]["parameters"].get_dict()["input"]
+    # relax leg: cheap override, still a relax run
+    assert relax["scf_thr"] == "1e-4"
+    assert relax["scf_nmax"] == 250
+    assert relax["calculation"] == "relax"
+    # final SCF: the untouched preset == what the host SCF runs
+    assert final["scf_thr"] == "1e-6"
+    assert final["calculation"] == "scf"
+    assert "scf_nmax" not in final
+    # shared plumbing
+    assert inputs["base_final_scf"]["kpoints"].get_kpoints_mesh()[0] == [4, 4, 4]
+    # the final SCF keeps the plugin's 302 handler alive (2 = run + 1 retry);
+    # the relax leg stays at 0 (no automatic re-relaxation)
+    assert inputs["base_final_scf"]["max_iterations"].value == 2
+    assert inputs["base"]["max_iterations"].value == 0
+    assert "code" in inputs["base_final_scf"]["abacus"]
+
+
+def test_relax_block_kpoints_mesh_applies_to_relax_only(aiida_profile_clean):
+    """A coarse mesh in the block is used by the relax run; the final SCF keeps
+    the production mesh (host consistency)."""
+    base = _preset_base(scf_thr="1e-6", mesh=(4, 4, 4))
+    process = _instantiate_relax_block(
+        {"parameters": {"scf_thr": "1e-4"}, "kpoints_mesh": [2, 2, 2]}, base=base
+    )
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    inputs = process._make_calc_inputs(cell["defect"], "defect_cell", mode="relax")
+
+    assert inputs["base"]["kpoints"].get_kpoints_mesh()[0] == [2, 2, 2]
+    assert inputs["base_final_scf"]["kpoints"].get_kpoints_mesh()[0] == [4, 4, 4]
+
+
+def test_relax_block_ignored_in_scf_mode(aiida_profile_clean):
+    """In scf mode the leg is already a plain SCF — the block is ignored."""
+    process = _instantiate_relax_block(
+        {"parameters": {"scf_thr": "1e-4"}}, mode="scf", base=_relax_base()
+    )
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    inputs = process._make_calc_inputs(cell["host"], "host_cell", mode="scf")
+    assert "base_final_scf" not in inputs
+    assert "abacus" in inputs  # plain abacus.base layout
+
+
+def test_relax_block_rejects_unknown_keys(aiida_profile_clean):
+    process = _instantiate_relax_block({"parameters": {}, "kpoints": [2, 2, 2]})
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    with pytest.raises(ValueError, match="unknown 'relax' keys"):
+        process._make_calc_inputs(cell["defect"], "defect_cell", mode="relax")
+
+
+def test_final_scf_inputs_pass_abacus_relax_spec(aiida_profile, aiida_localhost):
+    """The generated ``base_final_scf`` namespace is accepted by abacus.relax.
+
+    This pins the port names / required inputs of the plugin's second base
+    namespace — a typo there would only show up after a full relax finished,
+    i.e. hours of supercell time later.
+    """
+    from aiida.engine.utils import instantiate_process
+    from aiida.manage.manager import get_manager
+    from aiida.plugins import WorkflowFactory
+
+    code = orm.InstalledCode(
+        label="final_scf_spec_code",
+        computer=aiida_localhost,
+        filepath_executable="/bin/true",
+    ).store()
+    options = {
+        "resources": {"num_machines": 1, "num_mpiprocs_per_machine": 1},
+        "withmpi": False,
+        "max_wallclock_seconds": 600,
+    }
+    base = {
+        "abacus": {
+            "code": code,
+            "parameters": orm.Dict(
+                dict={"input": {"calculation": "scf", "scf_thr": "1e-4"}}
+            ),
+            "metadata": {"options": options},
+        },
+        # no ``pseudo_family``: the port is optional and a dummy family
+        # group would not exist in the test profile (it is validated).
+    }
+    process = instantiate_process(
+        get_manager().get_runner(),
+        AbacusDefectsWorkChain,
+        structure=_structure(),
+        defect=orm.Dict(
+            dict={"type": "vacancy", "site_index": 0, "element": "U", "label": "v"}
+        ),
+        wf_parameters=orm.Dict(dict={"mode": "relax"}),
+        supercell_matrix=orm.List(list=[2, 2, 2]),
+        base=base,
+        relax=orm.Dict(
+            dict={"parameters": {"scf_thr": "1e-4"}, "kpoints_mesh": [2, 2, 2]}
+        ),
+    )
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    inputs = process._make_calc_inputs(cell["defect"], "defect_cell", mode="relax")
+
+    relax_spec = WorkflowFactory("abacus.relax").spec().inputs
+    assert "base_final_scf" in relax_spec
+    err = relax_spec.validate(dict(inputs))
+    assert err is None, f"abacus.relax rejected the inputs: {err}"
+
+
+# ---------------------------------------------------------------------------
+# verify_forces / verify_stress: check the relaxed geometry at final-SCF params
+# ---------------------------------------------------------------------------
+
+
+def test_verify_forces_sets_cal_force_on_final_scf_only(aiida_profile_clean):
+    """``verify_forces`` → ``cal_force 1`` on the final SCF, not on the relax."""
+    process = _instantiate_relax_block(
+        {"parameters": {"scf_thr": "1e-4"}, "verify_forces": True},
+        base=_preset_base(),
+    )
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    inputs = process._make_calc_inputs(cell["defect"], "defect_cell", mode="relax")
+
+    final = inputs["base_final_scf"]["abacus"]["parameters"].get_dict()["input"]
+    relax = inputs["base"]["abacus"]["parameters"].get_dict()["input"]
+    assert final["cal_force"] == 1
+    assert final["calculation"] == "scf"
+    assert "cal_force" not in relax
+    assert "cal_stress" not in final
+
+
+def test_verify_stress_sets_cal_stress(aiida_profile_clean):
+    process = _instantiate_relax_block(
+        {"parameters": {}, "verify_forces": True, "verify_stress": True},
+        base=_preset_base(),
+    )
+    process.generate_structures()
+    cell = process.ctx.cells[0]
+    final = process._make_calc_inputs(
+        cell["defect"], "defect_cell", mode="relax"
+    )["base_final_scf"]["abacus"]["parameters"].get_dict()["input"]
+    assert final["cal_force"] == 1
+    assert final["cal_stress"] == 1
+
+
+def _stub_child_with_forces(energy, forces=None, stress=None):
+    data = {"total_energy": energy}
+    if forces is not None:
+        data["final_forces"] = forces
+    if stress is not None:
+        data["final_stress"] = stress
+    return SimpleNamespace(
+        is_finished_ok=True,
+        outputs=SimpleNamespace(misc=SimpleNamespace(get_dict=lambda: data)),
+    )
+
+
+def test_read_force_metrics(aiida_profile_clean):
+    """Max |F| (eV/Å) and max |stress| (kBar) from the final SCF's misc."""
+    process = _instantiate_relax_block({"parameters": {}, "verify_forces": True})
+    child = _stub_child_with_forces(
+        -100.0,
+        forces=[[0.0, 0.0, 0.0], [0.06, -0.08, 0.0], [1.0, 0.0, 0.0]],
+        stress=[[1.0, 2.0, 0.0, 0.0, 0.0, 0.0]],
+    )
+    metrics = process._read_force_metrics(child)
+    assert metrics["max_force_ev_perA"] == pytest.approx(1.0)
+    assert metrics["max_stress_kbar"] == pytest.approx(2.0)
+    # no forces/stress computed → empty
+    assert process._read_force_metrics(_stub_abacus_child(-1.0)) == {}
+
+
+def test_gather_results_records_force_check(aiida_profile_clean):
+    """The per-cell output carries the verification verdict."""
+    process = _instantiate_relax_block(
+        {"parameters": {}, "verify_forces": True},
+        base=_relax_base(),
+        relax_settings={"force_cutoff": 0.05, "stress_cutoff": 1.0},
+    )
+    process.generate_structures()
+    process.ctx.host_0_wc = _stub_abacus_child(-100.0)
+    process.ctx.defect_0_wc = _stub_child_with_forces(
+        -90.0, forces=[[0.0, 0.0, 0.2]]
+    )
+    assert process.gather_results() is None
+    out = process._outputs["output_parameters"].get_dict()
+    cell = out["cells"][0]
+    assert cell["final_max_force_ev_perA"] == pytest.approx(0.2)
+    assert cell["force_cutoff_ev_perA"] == pytest.approx(0.05)
+    assert cell["force_check_passed"] is False
+
+
+def test_gather_results_force_check_passes(aiida_profile_clean):
+    process = _instantiate_relax_block(
+        {"parameters": {}, "verify_forces": True},
+        base=_relax_base(),
+        relax_settings={"force_cutoff": 0.1},
+    )
+    process.generate_structures()
+    process.ctx.host_0_wc = _stub_abacus_child(-100.0)
+    process.ctx.defect_0_wc = _stub_child_with_forces(
+        -90.0, forces=[[0.0, 0.02, 0.03]]
+    )
+    assert process.gather_results() is None
+    cell = process._outputs["output_parameters"].get_dict()["cells"][0]
+    assert cell["force_check_passed"] is True
+
+
+def test_read_force_metrics_movable_mask(aiida_profile_clean):
+    """Frozen atoms keep their constraint forces — only movable ones count."""
+    process = _instantiate_relax_block({"parameters": {}, "verify_forces": True})
+    child = _stub_child_with_forces(
+        -100.0,
+        forces=[[0.0, 0.0, 0.9], [0.0, 0.02, 0.0], [0.0, 0.0, 0.03]],
+    )
+    # atom 0 is frozen by the selective relaxation
+    metrics = process._read_force_metrics(child, [False, True, True])
+    assert metrics["max_force_ev_perA"] == pytest.approx(0.03)
+    # without a mask every atom counts
+    assert process._read_force_metrics(child)["max_force_ev_perA"] == pytest.approx(0.9)
+
+
+def test_read_force_metrics_reports_component_too(aiida_profile_clean):
+    """ABACUS's relax criterion is the largest COMPONENT, ours is the norm.
+
+    Both numbers are reported so a "converged in ABACUS but 0.126 here"
+    discrepancy can be attributed to the criterion or to the parameters.
+    """
+    process = _instantiate_relax_block({"parameters": {}, "verify_forces": True})
+    child = _stub_child_with_forces(
+        -100.0, forces=[[0.07, 0.07, 0.07], [0.0, 0.0, 0.0]]
+    )
+    metrics = process._read_force_metrics(child)
+    assert metrics["max_force_ev_perA"] == pytest.approx(0.07 * 3**0.5, rel=1e-9)
+    assert metrics["max_force_component_ev_perA"] == pytest.approx(0.07)

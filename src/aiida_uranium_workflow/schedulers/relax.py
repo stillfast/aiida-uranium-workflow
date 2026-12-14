@@ -40,16 +40,16 @@ def parse_relax_protocol(protocol: Dict[str, Any]) -> Dict[str, Any]:
         test:
           abacus:
             relax_type: volume
-            force_cutoff: 0.03
+            force_cutoff: 0.005
             meta_convergence: true
             ...
           vasp:
             relax_type: volume
-            force_cutoff: 0.05
+            force_cutoff: 0.005
             ...
           fleur:
             relaxation_type: atoms
-            force_criterion: 0.00097
+            force_criterion: 0.0001
             ...
 
     Every block is forwarded verbatim to the respective adapter

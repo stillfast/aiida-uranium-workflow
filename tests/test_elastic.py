@@ -178,6 +178,23 @@ class TestApplyDeformationMatrix:
         # cos(angle) ≈ −γ for the tilted vector; |γ| must be the Voigt ε6.
         assert abs(gamma) == pytest.approx(0.01, abs=1e-9)
 
+    def test_accepts_structural_kind_labels(self, aiida_profile):
+        """FLEUR names its kinds ``U-1``; the deformation must still work.
+
+        ``append_atom`` only accepts element symbols, so the kind label of a
+        site cannot be reused as a symbol (this crashed the FLEUR elastic
+        workchain with ``UnsupportedSpeciesError: 'U-1'``).
+        """
+        from aiida import orm
+
+        from aiida_uranium_workflow.utils.elastic import apply_deformation_matrix
+
+        structure = orm.StructureData(cell=self.CELL, pbc=True)
+        structure.append_atom(position=[0.0, 0.0, 0.0], symbols=["U"], name="U-1")
+        deformed = apply_deformation_matrix(structure, np.eye(3) * 1.01)
+        assert deformed.get_symbols_set() == {"U"}
+        np.testing.assert_allclose(np.asarray(deformed.cell), self.CELL * 1.01, atol=1e-10)
+
 
 class TestFitElasticFromStress:
     def test_recovers_cubic_tensor(self):
@@ -492,3 +509,20 @@ class TestElasticStability:
         )
         assert "UNSTABLE" not in table
         assert "⚠️" not in table
+
+
+def test_crystal_system_accepts_fleur_kind_names():
+    """FLEUR names its kinds "U-1", which pymatgen cannot read as a symbol.
+
+    ``gather_results`` asks for the crystal system of the input structure, so a
+    FLEUR-relaxed cell (kind names like "U-1") made the elastic workchain die
+    with IndexError while assembling its outputs.
+    """
+    pytest.importorskip("pymatgen")
+    from aiida import orm
+
+    from aiida_uranium_workflow.utils.elastic import crystal_system_of
+
+    structure = orm.StructureData(cell=[[3.45, 0.0, 0.0], [0.0, 3.45, 0.0], [0.0, 0.0, 3.45]])
+    structure.append_atom(position=(0.0, 0.0, 0.0), symbols=["U"], name="U-1")
+    assert crystal_system_of(structure) == "cubic"

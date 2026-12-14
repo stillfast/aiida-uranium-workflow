@@ -82,9 +82,12 @@ def structure_to_pymatgen(structure) -> Any:
     """Convert an AiiDA StructureData to a pymatgen Structure."""
     from pymatgen.core import Structure as PmgStructure
 
+    # ``site.kind_name`` is not an element symbol: FLEUR labels its kinds
+    # "U-1", which pymatgen's get_el_sp cannot parse (IndexError).
+    species = [structure.get_kind(site.kind_name).symbol for site in structure.sites]
     return PmgStructure(
         lattice=structure.cell,
-        species=[site.kind_name for site in structure.sites],
+        species=species,
         coords=[site.position for site in structure.sites],
         coords_are_cartesian=True,
     )
@@ -200,7 +203,10 @@ def apply_deformation_matrix(structure, deformation: np.ndarray):
     sd = StructureData(cell=new_cell, pbc=True)
     for site in structure.sites:
         frac = np.linalg.solve(cell.T, np.asarray(site.position, dtype=float))
-        sd.append_atom(position=frac @ new_cell, symbols=[site.kind_name])
+        # append_atom wants element symbols, not kind labels: FLEUR names its
+        # kinds "U-1", which UnsupportedSpeciesError rejects.
+        symbol = structure.get_kind(site.kind_name).symbol
+        sd.append_atom(position=frac @ new_cell, symbols=[symbol])
     return sd
 
 

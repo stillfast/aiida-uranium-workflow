@@ -36,11 +36,46 @@
 # k-mesh it carries no physics and can be disabled with ``symmetry: 0``
 # (verified: 5.2× speedup on 4×4×4, ΔE = 0.03 meV/atom).
 #
+# NOTE on precision vs size: the protocol-level key ``scf_thr_per_atom``
+# (ABACUS only, optional) switches on an atom-count scaling of the SCF
+# density threshold
+#     scf_thr = scf_thr_per_atom × N_atom        (no floor, no cap)
+# Rationale: the density error that matters is per atom, while a total
+# energy (and any energy difference) scales with N — so a large cell may
+# run a looser criterion without moving the result, instead of burning
+# 250 steps chasing 1e-6. Typical value 1e-6:
+#     primitive/2 atoms → 2e-6     128 atoms → 1.3e-4
+#    432 atoms → 4.3e-4           1024 atoms → 1.0e-3
+# Omitted (default) = the ``scf.yml`` preset's ``scf_thr`` is used
+# unchanged. An explicit per-entry ``scf_thr`` still wins over the
+# formula. The effective value is shown in the report's ``scf_thr`` column.
+#
 #   input.json:
 #     "parameters": {
 #         "abacus":  {"scf": ["lcao_r"]},   # SCF base (scf.yml)
 #         "supercell": "test"               # this protocol preset
 #     }
+#
+#   per protocol, next to ``supercells``:
+#     scf_thr_per_atom: 1e-6
+#
+# NOTE on memory vs size: the protocol-level key ``memory_check`` (LCAO
+# only, optional) makes the WorkChain estimate the dense LCAO matrices of
+# every supercell *before* submitting it and refuse the ones that cannot
+# fit. H, S and DMK are each NLOCAL² × 8 B, plus NLOCAL × NBANDS × 8 B for
+# the wavefunction coefficients, so the footprint grows quadratically with
+# the cell while the node memory stays fixed:
+#     4000 atoms, 43 orbitals/atom → NLOCAL 172 000 → 3 × 237 GB + 46 GB = 756 GB
+#     8788 atoms, 43 orbitals/atom → NLOCAL 377 884 → 3 × 1.14 TB + 223 GB = 3.65 TB
+#     6912 atoms, 17 orbitals/atom → NLOCAL 117 504 → 386 GB        (fits)
+#   per protocol, next to ``supercells``:
+#     memory_check:
+#       electron_config: 4s2p2d2f1g      # or orbitals_per_atom: 43
+#       memory_per_node_gb: 1500
+#       max_fraction: 0.8                 # optional, default 0.8
+#   Without ``memory_per_node_gb`` the estimate is only reported, never
+#   enforced. A cell over the budget exits the WorkChain with 306
+#   ``ERROR_MEMORY_ESTIMATE``.
 
 test:
   abacus:
@@ -62,6 +97,9 @@ test:
       #   label: skew
       #   kpoints_distance: 0.1
       #   scf_thr: 1e-6
+    # Optional: scf_thr = 1e-6 × N_atom for every supercell (see the
+    # header). An explicit per-entry ``scf_thr`` (above) still wins.
+    # scf_thr_per_atom: 1e-6
 
 test333:
   abacus:
@@ -2705,12 +2743,27 @@ pexsi_symm_smoke:
         pexsi_symm: false
         scf_nmax: 3
 
-# 15_dm_purification：只跑一个 3x3x3（54 原子）来导出 H、S、DM 参考
+# 15_dm_purification：跑 3x3x3（54 原子）来导出 H、S、DM 参考
 purif_dump_333:
   abacus:
     supercells:
       - matrix: [[3, 0, 0], [0, 3, 0], [0, 0, 3]]
         label: 3x3x3_dump
+        kpoints_mesh: [1, 1, 1]
+
+# 15_dm_purification 的第二级：6x6x6（432 原子），同一套 scf preset（lcao_purif_dump，
+# 即 H_54 的产出路径：ecutwfc 65 / scf_thr 1e-6 / genelpa / gamma_only /
+# out_mat_hs "1 12" / fd σ=0.1 eV / sg15_sz），唯一变量是超胞大小。
+# 目的：把 H、S 扩到 NLOCAL = 432×26 = 11232，以便量 |ρ_ij| 随原子间距离的衰减长度 ξ。
+# 为什么不用 5x5x5（250 原子）：6x6x6 晶胞 20.67 Å ⇒ 最小镜像距离可到 10.3 Å，
+# 比 5x5x5 的 8.6 Å 对拟 ξ 更有余量；成本只差 ~2.5 倍文本量（仍是 1 节点 10-16 min）。
+# 注：out_mat_hs 第二个数是**精度位数**（read_input_item_output.cpp:244 → save_mat 的
+# setprecision），不是输出间隔；填 1 只有 1 位有效数字，会毁掉 |ρ_ij| 的衰减曲线。
+purif_dump_666:
+  abacus:
+    supercells:
+      - matrix: [[6, 0, 0], [0, 6, 0], [0, 0, 6]]
+        label: 6x6x6_dump
         kpoints_mesh: [1, 1, 1]
 
 # ============================================================================
@@ -2995,3 +3048,15 @@ conv_11x11x11_restart:
         scf_os_stop: 1
         scf_os_ndim: 8
         scf_os_thr: -0.01
+
+# ============================================================================
+# 2662 原子（11x11x11）单点 SCF 收敛实验（2026-11-03）
+# 对应 SCF preset `lcao_14ve_100Ry_conv`，metadata `yeesuan_ys_48h`。
+# ============================================================================
+conv_2662:
+  abacus:
+    supercells:
+      - matrix: [[11, 0, 0], [0, 11, 0], [0, 0, 11]]
+        label: 11x11x11
+        mixing_ndim: 24
+        kpoints_mesh: [1, 1, 1]

@@ -392,6 +392,20 @@ spec 里 `"backend": "vasp"`：
 
 `aiida-uranium plot -i band.json -o fig/`（DOS 同理，`"mode": "dos"`）。
 
+**DOS / PDOS 默认为每原子归一化**（y 轴 `eV⁻¹ atom⁻¹`）：曲线会除以 band/DOS
+实际计算所用晶胞的原子数 —— 注意是 seekpath **原胞**，不是输入胞（α-U 的 4 原子
+常规胞对应 2 原子原胞，用输入胞会差一倍）。要画整胞 DOS（`eV⁻¹`），在 `figure`
+里写 `"per_atom": false`，或命令行加 `--no-per-atom`。
+
+自动取不到原子数时不会报错：该图整体退回整胞 DOS（y 轴标 `1/eV`）并打印
+warning；显式指定 `"natoms": N` 或 `--natoms N` 即可归一化。`figure.ylabel`
+仍优先；只有写成裸 `"DOS"`/`"PDOS"` 时会在归一化下自动补上单位。
+
+```json
+"figure": {"per_atom": true, "ylim": [0, 6],
+           "ylabel": "DOS (eV$^{-1}$ atom$^{-1}$)", "fig_name": "dos.png"}
+```
+
 > **VASP 的投影态密度（`run_proj_dos: true`）走 DOSCAR，不走 vasprun**：
 > DOS 那一步带 `LORBIT=11` 时，VASP 会写逐原子 lm 分解的 DOSCAR
 > （U 为 1+16 列：s / py px pz / 5×d / 7×f）；parsevasp 的 `Doscar` 能读所有列布局，

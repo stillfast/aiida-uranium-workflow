@@ -170,3 +170,70 @@ class TestFailedNodeTolerance:
         assert summary["time_s"] is None
         assert summary["scf_steps"] is None
         assert summary["natoms"] is None
+
+
+# ---------------------------------------------------------------------------
+# VASP electronic-step count (run_status.last_iteration_index)
+# ---------------------------------------------------------------------------
+
+
+class TestVaspElecSteps:
+    """VASP reports its SCF iterations in ``run_status``, not in a log.
+
+    The defect / supercell reports print a per-leg SCF-step column; before
+    this helper the VASP rows rendered ``—`` while ABACUS counted the
+    iterations from ``running_scf.log``.
+    """
+
+    @staticmethod
+    def _node(misc):
+        from types import SimpleNamespace
+
+        outputs = SimpleNamespace(misc=SimpleNamespace(get_dict=lambda: misc))
+        return SimpleNamespace(outputs=outputs, inputs=SimpleNamespace())
+
+    def test_static_run(self):
+        from aiida_uranium_workflow.utils.parsers import vasp_elec_steps
+
+        node = self._node({"run_status": {"last_iteration_index": [1, 24]}})
+        assert vasp_elec_steps(node) == 24
+
+    def test_last_ionic_step_of_a_relax(self):
+        from aiida_uranium_workflow.utils.parsers import vasp_elec_steps
+
+        # A relaxation ends with [ionic_step, electronic] = [37, 9].
+        node = self._node({"run_status": {"last_iteration_index": [37, 9]}})
+        assert vasp_elec_steps(node) == 9
+
+    def test_missing_or_malformed_field(self):
+        from aiida_uranium_workflow.utils.parsers import vasp_elec_steps
+
+        assert vasp_elec_steps(self._node({})) is None
+        assert vasp_elec_steps(self._node({"run_status": {}})) is None
+        assert vasp_elec_steps(self._node({"run_status": None})) is None
+        # only the ionic index, no electronic count
+        assert (
+            vasp_elec_steps(self._node({"run_status": {"last_iteration_index": [1]}}))
+            is None
+        )
+
+    def test_node_without_misc(self):
+        from types import SimpleNamespace
+
+        from aiida_uranium_workflow.utils.parsers import vasp_elec_steps
+
+        assert vasp_elec_steps(SimpleNamespace(outputs=SimpleNamespace())) is None
+
+    def test_fetch_summary_vasp_uses_it(self):
+        from aiida_uranium_workflow.utils.parsers import fetch_summary
+
+        misc = {
+            "total_energies": {"energy_extrapolated": -89.11243462},
+            "run_stats": {"total_cpu_time_used": 915.927},
+            "run_status": {"last_iteration_index": [1, 12]},
+        }
+        summary = fetch_summary(self._node(misc), "vasp")
+        assert summary["energy_ev"] == pytest.approx(-89.11243462)
+        assert summary["time_s"] == pytest.approx(915.927)
+        assert summary["scf_steps"] == 12
+        assert summary["natoms"] is None  # no structure on the stand-in

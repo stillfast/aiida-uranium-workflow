@@ -75,6 +75,16 @@ def _child_scf_stats(scf_pk: Any) -> Dict[str, Any]:
         return {}
 
 
+def _fmt_thr(value: Any) -> str:
+    """Render an ``scf_thr`` (scientific, e.g. ``4.32e-04``) or ``—``."""
+    if value is None:
+        return "—"
+    try:
+        return f"{float(value):.2e}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def generate_summary_table(output_params: Dict[str, Any]) -> str:
     """Render the per-supercell energy / volume table."""
     cells = output_params.get("cells") or []
@@ -83,8 +93,8 @@ def generate_summary_table(output_params: Dict[str, Any]) -> str:
 
     lines = [
         "| label | matrix | natoms | volume (Å³) | energy (eV) "
-        "| energy/atom (eV) | time (s) | scf steps |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| energy/atom (eV) | time (s) | scf steps | scf_thr |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for cell in cells:
         stats = {}
@@ -95,7 +105,7 @@ def generate_summary_table(output_params: Dict[str, Any]) -> str:
             lines.append(
                 f"| {cell.get('label', '—')} | {_fmt(cell.get('matrix'), 0)} "
                 f"| {cell.get('natoms', '—')} | {_fmt(cell.get('volume'))} "
-                f"| — | — | — | — |"
+                f"| — | — | — | — | {_fmt_thr(cell.get('scf_thr'))} |"
             )
             continue
         if cell.get("time_s") is None or cell.get("scf_steps") is None:
@@ -110,7 +120,8 @@ def generate_summary_table(output_params: Dict[str, Any]) -> str:
             f"| {_fmt(cell.get('energy'))} "
             f"| {_fmt(_energy_per_atom(cell))} "
             f"| {_fmt(stats.get('time_s', cell.get('time_s')), 0)} "
-            f"| {stats.get('scf_steps') or cell.get('scf_steps') or '—'} |"
+            f"| {stats.get('scf_steps') or cell.get('scf_steps') or '—'} "
+            f"| {_fmt_thr(cell.get('scf_thr'))} |"
         )
     return "\n".join(lines)
 

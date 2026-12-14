@@ -227,11 +227,21 @@ class TestMethodSpecBackendToKey:
         }
         assert "vasp" not in spec.backend_to_key
 
-    def test_defects_has_abacus_and_fleur(self):
-        """defects covers abacus + fleur (no VASP)."""
+    def test_defects_has_abacus_vasp_and_fleur(self):
+        """defects covers abacus + vasp + fleur.
+
+        The VASP entry in ``class_to_backend`` is what lets
+        ``aiida-uranium report`` render a ``VaspDefectsWorkChain`` instead
+        of skipping it with ``unsupported WorkChain type``. The output.json
+        key layout is unchanged: VASP keeps the ``utils/cal_json`` default
+        key (the workflow name, ``defects``), so ``backend_to_key`` still
+        only pins the historical ABACUS / FLEUR ``scf`` key.
+        """
         spec = METHOD_SPECS["defects"]
         assert spec.backend_to_key == {"abacus": "scf", "fleur": "scf"}
-        assert "vasp" not in spec.backend_to_key
+        assert spec.class_to_backend["AbacusDefectsWorkChain"] == "abacus"
+        assert spec.class_to_backend["VaspDefectsWorkChain"] == "vasp"
+        assert spec.class_to_backend["FleurDefectsWorkChain"] == "fleur"
 
 
 class TestShortIdPassthrough:

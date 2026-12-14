@@ -51,6 +51,14 @@ def generate_summary_table(output_params: Dict[str, Any]) -> str:
         ("defect type", defect.get("type")),
         ("defect label", defect.get("label")),
         ("mode", output_params.get("mode")),
+        # Only shown when the legs really differ: in relax mode the perfect
+        # host runs an SCF (nothing to relax) while the defect relaxes.
+        (
+            "host mode",
+            output_params.get("host_mode")
+            if output_params.get("host_mode") != output_params.get("mode")
+            else None,
+        ),
         ("host atoms", output_params.get("host_natoms")),
         ("defect atoms", output_params.get("defect_natoms")),
         ("host energy", f"{_fmt(output_params.get('host_energy_ev'))} eV"),
@@ -103,6 +111,29 @@ def generate_failures_table(output_params: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _fmt_force(value: Any, passed: Any) -> str:
+    """Render the verified max|F| of the final SCF (⚠ when above the cutoff)."""
+    if value is None:
+        return "—"
+    try:
+        text = f"{float(value):.3f}"
+    except (TypeError, ValueError):
+        return str(value)
+    if passed is False:
+        return f"{text} ⚠"
+    return text
+
+
+def _fmt_thr(value: Any) -> str:
+    """Render an ``scf_thr`` (scientific, e.g. ``4.32e-04``) or ``—``."""
+    if value is None:
+        return "—"
+    try:
+        return f"{float(value):.2e}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def generate_cells_table(output_params: Dict[str, Any]) -> str:
     """Render the per-supercell formation energies (multi-cell scans).
 
@@ -110,13 +141,19 @@ def generate_cells_table(output_params: Dict[str, Any]) -> str:
     whether E_f is converged with respect to the cell size. The runtime
     columns mirror the supercell report (``time`` / ``scf steps``) — here
     split into the host and defect legs, since every cell runs both.
+    The ``scf_thr`` columns show the effective threshold when the
+    ``scf_thr_per_atom`` switch scaled it (``k × N_atom``; host and defect
+    differ because a vacancy removes one atom), and ``—`` otherwise.
     """
     cells = output_params.get("cells") or []
     lines = [
         "| supercell | matrix | k-mesh | N_host | N_defect | E_host (eV) | "
         "E_defect (eV) | E_f (eV) | t_host (s) | t_defect (s) | "
-        "steps host | steps defect |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "steps host | steps defect | scf_thr host | scf_thr defect | "
+        "max|F| norm final (eV/Å) | max|F| comp final (eV/Å) | "
+        "relax force_cutoff (eV/Å) |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | "
+        "--- | --- | --- | --- | --- |",
     ]
     for cell in cells:
         mesh = cell.get("kpoints_mesh")
@@ -126,7 +163,7 @@ def generate_cells_table(output_params: Dict[str, Any]) -> str:
         steps_defect = cell.get("scf_steps_defect")
         lines.append(
             "| {label} | {matrix} | {mesh} | {nh} | {nd} | {eh} | {ed} | {ef} | "
-            "{th} | {td} | {sh} | {sd} |".format(
+            "{th} | {td} | {sh} | {sd} | {sth} | {std} | {mf} | {mc} | {fc} |".format(
                 label=cell.get("label") or "—",
                 matrix=_fmt(cell.get("matrix")),
                 mesh=_fmt(mesh) if mesh is not None else "preset",
@@ -139,9 +176,98 @@ def generate_cells_table(output_params: Dict[str, Any]) -> str:
                 td=_fmt(cell.get("time_defect_s"), 0),
                 sh=steps_host if steps_host is not None else "—",
                 sd=steps_defect if steps_defect is not None else "—",
+                sth=_fmt_thr(cell.get("scf_thr_host")),
+                std=_fmt_thr(cell.get("scf_thr_defect")),
+                mf=_fmt_force(
+                    cell.get("final_max_force_ev_perA"),
+                    cell.get("force_check_passed"),
+                ),
+                mc=_fmt_force(
+                    cell.get("final_max_force_component_ev_perA"), None
+                ),
+                fc=_fmt(cell.get("force_cutoff_ev_perA"), 3),
             )
         )
     return "\n".join(lines)
+
+
+def _backfill_runtime_metrics(
+    output_params: Dict[str, Any], workchain_node, workflow_type: str
+) -> Dict[str, Any]:
+    """Fill missing ``time_*_s`` / ``scf_steps_*`` from the child nodes.
+
+    ``gather_results`` stores the per-leg runtime / SCF-step columns in
+    ``output_parameters`` at run time, so a run computed before the parser
+    exposed them (e.g. VASP before ``run_status`` was read, or a FLEUR run
+    that has no unified summary) keeps ``None`` there forever. The child
+    WorkChain pks *are* stored, so the report can re-derive the two
+    columns from the nodes — purely presentational, the stored Dict is
+    never modified (a local copy is returned).
+
+    Best-effort by design: a missing / unreadable node, an archive that
+    does not contain the children or an unknown backend simply leaves the
+    column at ``—``. Nothing here can make a report fail.
+    """
+    cells = output_params.get("cells") or []
+    if workchain_node is None or not cells:
+        return output_params
+    pending = [
+        cell
+        for cell in cells
+        if any(
+            cell.get(key) is None
+            for key in ("time_host_s", "time_defect_s", "scf_steps_host", "scf_steps_defect")
+        )
+        and (cell.get("host_pk") is not None or cell.get("defect_pk") is not None)
+    ]
+    if not pending:
+        return output_params
+
+    try:
+        from aiida.orm import load_node
+
+        from aiida_uranium_workflow.utils.parsers import fetch_summary
+    except Exception:  # noqa: BLE001 — reporting must never hard-fail
+        return output_params
+
+    summaries: Dict[Any, dict] = {}
+
+    def _summary(pk) -> dict:
+        if pk not in summaries:
+            try:
+                summaries[pk] = fetch_summary(load_node(int(pk)), workflow_type) or {}
+            except Exception:  # noqa: BLE001 — best-effort, see docstring
+                summaries[pk] = {}
+        return summaries[pk]
+
+    new_cells = []
+    for cell in cells:
+        if not any(
+            cell.get(key) is None
+            for key in ("time_host_s", "time_defect_s", "scf_steps_host", "scf_steps_defect")
+        ):
+            new_cells.append(cell)
+            continue
+        cell = dict(cell)
+        for pk_key, time_key, steps_key in (
+            ("host_pk", "time_host_s", "scf_steps_host"),
+            ("defect_pk", "time_defect_s", "scf_steps_defect"),
+        ):
+            if cell.get(time_key) is not None and cell.get(steps_key) is not None:
+                continue
+            pk = cell.get(pk_key)
+            if pk is None:
+                continue
+            summary = _summary(pk)
+            if cell.get(time_key) is None and summary.get("time_s") is not None:
+                cell[time_key] = summary["time_s"]
+            if cell.get(steps_key) is None and summary.get("scf_steps") is not None:
+                cell[steps_key] = summary["scf_steps"]
+        new_cells.append(cell)
+
+    enriched = dict(output_params)
+    enriched["cells"] = new_cells
+    return enriched
 
 
 def generate_report(
@@ -153,6 +279,9 @@ def generate_report(
     report_stem: str | None = None,
 ) -> str:
     """Generate a complete Markdown report for a defect WorkChain."""
+    output_params = _backfill_runtime_metrics(
+        output_params, workchain_node, workflow_type
+    )
     cells = output_params.get("cells") or []
     failures = output_params.get("failures") or []
     lines: List[str] = [

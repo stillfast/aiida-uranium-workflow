@@ -172,6 +172,32 @@ def fetch_vasp(node) -> Tuple[Optional[float], Optional[float]]:
     return energy, cpu_time
 
 
+def vasp_elec_steps(node) -> Optional[int]:
+    """Electronic SCF iterations of a VASP run (``run_status``).
+
+    VASP's parser writes ``misc["run_status"]["last_iteration_index"]`` as
+    ``[ionic_iteration, electronic_iterations]`` of the *last* ionic step
+    (``[1, 24]`` for a static run), so the second entry is the electronic
+    step count of the run that produced the reported energy. Returns
+    ``None`` when the field is missing (older parser versions) or the node
+    has no ``misc`` output.
+    """
+    try:
+        misc = node.outputs.misc.get_dict()
+    except Exception:  # noqa: BLE001 — failed node without misc
+        return None
+    run_status = misc.get("run_status")
+    if not isinstance(run_status, dict):
+        return None
+    index = run_status.get("last_iteration_index")
+    try:
+        if not index or len(index) < 2:
+            return None
+        return int(index[1])
+    except (TypeError, ValueError):
+        return None
+
+
 def fetch_energy_time(node, backend: str) -> Tuple[Optional[float], Optional[float]]:
     """Dispatch to the right parser based on ``backend``.
 
@@ -236,8 +262,10 @@ def fetch_summary(node, backend: str) -> dict:
     ``backend`` is ``"abacus"`` / ``"vasp"``. The energy / time fields
     reuse :func:`fetch_abacus` / :func:`fetch_vasp`; ``natoms`` is the
     site count of the calc's input structure; ``scf_steps`` counts the
-    electronic iterations from the log (ABACUS) or is ``None`` when the
-    backend parser does not expose them (VASP).
+    electronic iterations from the ABACUS ``running_scf.log`` and, for
+    VASP, comes from the parser's ``run_status`` (see
+    :func:`vasp_elec_steps`) — ``None`` only when the log / field is
+    missing.
     """
     # ``retrieved`` may be absent on a failed node, like ``misc``
     try:
@@ -266,7 +294,7 @@ def fetch_summary(node, backend: str) -> dict:
             natoms = len(node.inputs.structure.sites)
         except Exception:  # noqa: BLE001
             natoms = None
-        scf_steps = None
+        scf_steps = vasp_elec_steps(node)
     else:
         raise ValueError(f"Unknown backend '{backend}'; expected 'abacus' or 'vasp'")
 

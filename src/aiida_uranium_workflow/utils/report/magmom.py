@@ -156,6 +156,34 @@ def _site_to_atom_moments(site_magnetization: Any) -> Optional[List[Any]]:
     return None
 
 
+def _site_moment_total(value: Any) -> Any:
+    """Reduce one VASP per-site moment to a single number.
+
+    The VASP ``site_moment`` entry is a dict like
+    ``{"d": 0.0, "f": 1.175, "p": 0.0, "s": 0.0, "tot": 1.249}``
+    (projected components + the site total, produced with ``LORBIT=11``).
+    The report only needs the total, so pick ``tot`` (falling back to
+    ``total`` / ``absolute`` / the first numeric value) and leave plain
+    scalars / vectors untouched.
+    """
+    if not isinstance(value, dict):
+        return value
+    for key in ("tot", "total", "absolute"):
+        if key in value and value[key] is not None:
+            return value[key]
+    for item in value.values():
+        if isinstance(item, (int, float)):
+            return item
+    return None
+
+
+def _site_moments_to_totals(values: Any) -> Any:
+    """Map ``_site_moment_total`` over a per-site moment list."""
+    if not isinstance(values, list):
+        return values
+    return [_site_moment_total(v) for v in values]
+
+
 def generate_magmom_matrix_table(
     output_params: Dict[str, Any],
     workflow_type: str = "abacus",
@@ -202,7 +230,7 @@ def generate_magmom_matrix_table(
     elif workflow_type == "vasp":
         raw = output_params.get("magnetization") or {}
         per_atom_final = {
-            pk: _site_to_atom_moments(v)
+            pk: _site_moments_to_totals(_site_to_atom_moments(v))
             for pk, v in (output_params.get("site_magnetization") or {}).items()
         }
         cell_total = {pk: _cell_total_vector(v) for pk, v in raw.items()}
@@ -264,12 +292,29 @@ def generate_magmom_matrix_table(
     # showing a whole column of "—".
     has_per_atom_final = any(isinstance(v, list) and v for v in per_atom_final.values())
 
+    # Initial (seed) moments are only shown when the gather actually carries
+    # the ``magmom_list`` — otherwise the whole M_start block renders as "—"
+    # and only makes the table unreadable.
+    start_matrix = [
+        [
+            _initial_atom_mag(
+                magmom_list[idx] if idx < len(magmom_list) else None, i
+            )
+            for i in range(natoms)
+        ]
+        for idx in range(len(pks))
+    ]
+    has_start = any(
+        cell != "—" for row in start_matrix for cell in row
+    )
+
     header = ["pk", f"E_tot ({e_unit})", "ΔE vs ref (meV)", "M_cell (µ_B)"]
     if has_per_atom_final:
         for i in range(natoms):
             header.append(f"M_U{i + 1} (µ_B)")
-    for i in range(natoms):
-        header.append(f"M_start_U{i + 1} (µ_B)")
+    if has_start:
+        for i in range(natoms):
+            header.append(f"M_start_U{i + 1} (µ_B)")
     lines = [
         "| " + " | ".join(header) + " |",
         "| --- | " + " | ".join("---" for _ in header[1:]) + " |",
@@ -296,7 +341,7 @@ def generate_magmom_matrix_table(
         else:
             fin_cols = []
 
-        start_cols = [_initial_atom_mag(entry, i) for i in range(natoms)]
+        start_cols = start_matrix[idx] if has_start else []
 
         row = [str(pk), e_str, de_str, cell_str] + fin_cols + start_cols
         lines.append("| " + " | ".join(row) + " |")

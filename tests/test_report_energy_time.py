@@ -101,9 +101,13 @@ class TestSmearEnergyTable:
         out = generate_smear_energy_table(SMALL_ENERGY, sigma_unit="ev")
         assert "| smearing_method\\total_energy [eV] |" in out
 
-    def test_unit_annotation_Ry(self) -> None:
+    def test_unit_annotation_ignores_sigma_unit(self) -> None:
+        # ``sigma_unit`` labels the sigma axis only: the energies themselves
+        # are always eV, so an ABACUS ("ry") sweep must NOT print
+        # ``total_energy [Ry]`` above eV numbers.
         out = generate_smear_energy_table(SMALL_ENERGY, sigma_unit="ry")
-        assert "| smearing_method\\total_energy [Ry] |" in out
+        assert "| smearing_method\\total_energy [eV] |" in out
+        assert "total_energy [Ry]" not in out
 
     def test_cells_render_six_decimals(self) -> None:
         out = generate_smear_energy_table(SMALL_ENERGY, sigma_unit="ev")
@@ -166,13 +170,16 @@ class TestSmearReportHasThreeTables:
         assert "-1234.500000" in report  # energy row
         assert "12.300" in report  # time row
 
-    def test_ry_unit_in_abacus(self) -> None:
+    def test_energy_heading_is_ev_for_abacus(self) -> None:
+        # The sigma axis is in Ry for ABACUS, but the energies are eV, so the
+        # heading must not inherit the sigma unit.
         report = generate_smear_report(
             {"status": SMALL_STATUS, "total_energy": SMALL_ENERGY},
             pk=1,
             workflow_type="abacus",
         )
-        assert "## Total Energy [Ry]" in report
+        assert "## Total Energy [eV]" in report
+        assert "## Total Energy [Ry]" not in report
 
     def test_status_only_when_other_keys_missing(self) -> None:
         report = generate_smear_report(
@@ -259,7 +266,9 @@ class TestConvergenceReportHasThreeTables:
         }
         report = generate_convergence_report(params, pk=1, workflow_type="abacus")
         assert "## Calculation Status" in report
-        assert "## Total Energy [Ry]" in report
+        # Abscissa is ecutwfc [Ry], but the stored energies are eV.
+        assert "## Total Energy [eV]" in report
+        assert "## Total Energy [Ry]" not in report
         assert "## Wall Time [s]" in report
 
     def test_status_value_appears_in_table(self) -> None:
@@ -879,3 +888,51 @@ class TestRenderOverviewTable:
         }
         table = render_overview_table(out)
         assert "| 342670 | -27066.500000 | 75.000000 | 22.000000 | — |" in table
+
+    def test_pk_column_when_child_pk_present(self):
+        """``child_pk`` adds a ``pk`` column right after ``label``."""
+        from aiida_uranium_workflow.utils.report._common import (
+            render_overview_table,
+        )
+
+        out = {
+            "total_energy": {"ecutwfc_40_kpoints_distance_0_1": -10.5},
+            "wall_time_seconds": {"ecutwfc_40_kpoints_distance_0_1": 60.0},
+            "scf_steps": {"ecutwfc_40_kpoints_distance_0_1": 12},
+            "status": {"ecutwfc_40_kpoints_distance_0_1": 0},
+            "child_pk": {"ecutwfc_40_kpoints_distance_0_1": 542199},
+        }
+        table = render_overview_table(out)
+        assert "| label | pk | energy (eV) | time (s) | scf steps | exit |" in table
+        assert (
+            "| ecutwfc_40_kpoints_distance_0_1 | 542199 | -10.500000 "
+            "| 60.000000 | 12.000000 | 0 |"
+        ) in table
+
+    def test_pk_column_absent_without_child_pk(self):
+        """Without ``child_pk`` the table keeps its historical shape."""
+        from aiida_uranium_workflow.utils.report._common import (
+            render_overview_table,
+        )
+
+        out = {
+            "total_energy": {"a": -1.0},
+            "child_pk": {},  # empty -> no column
+        }
+        table = render_overview_table(out)
+        assert "| label | energy (eV) | time (s) | scf steps | exit |" in table
+        assert "| a | -1.000000 | — | — | — |" in table
+
+    def test_pk_cell_missing_label_renders_dash(self):
+        """A row without a pk keeps its energy and shows ``—``."""
+        from aiida_uranium_workflow.utils.report._common import (
+            render_overview_table,
+        )
+
+        out = {
+            "total_energy": {"a": -1.0, "b": -2.0},
+            "child_pk": {"a": 11},
+        }
+        table = render_overview_table(out)
+        assert "| a | 11 | -1.000000 | — | — | — |" in table
+        assert "| b | — | -2.000000 | — | — | — |" in table

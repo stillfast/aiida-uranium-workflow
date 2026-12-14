@@ -246,6 +246,29 @@ class SoftwareAdapter(ABC):
 
     # ---- internal helpers -------------------------------------------------
 
+    def _inject_ldau_mapping(self, inputs: dict[str, Any]) -> None:
+        """Forward the preset's ``ldau_mapping`` (DFT+U) to the child WorkChain.
+
+        VASP presets carry DFT+U settings as a sibling of ``parameters``::
+
+            ldau_mapping:
+              mapping: {"U": ["f", 4.0]}
+              utype: 2
+              felec: true
+
+        ``VaspWorkChain`` applies it through ``get_ldau_keys`` and writes
+        ``LDau`` + ``LDAUU``/``LDAUL``/``LDAUJ`` into the INCAR.  Without this
+        forwarding the INCAR only gets ``LDau: true`` (from the preset's
+        ``parameters.incar``) and no U values, so the +U preset silently runs
+        as a plain U=0 calculation — indistinguishable from the non-+U preset.
+        """
+        ldau = self.software_params.get("ldau_mapping")
+        if not ldau:
+            return
+        from aiida import orm
+
+        inputs["ldau_mapping"] = orm.Dict(dict=dict(ldau))
+
     def _inject_options(self, inputs: dict[str, Any], options: dict[str, Any]) -> None:
         """Place scheduler options under the calculation namespace.
 

@@ -17,6 +17,9 @@ Exit codes
 * 0   ``SUCCESS``      — all supercell SCFs finished OK.
 * 300 ``ERROR_CHILD``  — a supercell SCF child failed.
 * 305 ``ERROR_PARSER`` — could not parse a total energy.
+* 306 ``ERROR_MEMORY_ESTIMATE`` — the dense LCAO matrices of a supercell
+  cannot fit into the memory of the requested nodes (only checked when
+  the optional ``memory_check`` input is set).
 """
 
 from __future__ import annotations
@@ -24,6 +27,14 @@ from __future__ import annotations
 from aiida import orm
 from aiida.engine import calcfunction, WorkChain
 from aiida.plugins import WorkflowFactory
+
+from aiida_uranium_workflow.utils.lcao_memory import (
+    DEFAULT_N_MATRICES,
+    DEFAULT_VALENCE_ELECTRONS,
+    estimate_lcao_memory,
+    format_bytes,
+    orbitals_per_atom,
+)
 
 # The plugin's own ``abacus.base`` entry point (SCF child).
 _PluginBaseWorkChain = WorkflowFactory("abacus.base")
@@ -177,8 +188,33 @@ class SupercellScfWorkChain(WorkChain):
             help='Supercell protocol: {"supercells": [{"matrix": [[...]], '
             '"label": ..., "kpoints_mesh": [...], "scf_thr": ...}, ...]}',
         )
+        spec.input(
+            "scf_thr_per_atom",
+            valid_type=orm.Float,
+            required=False,
+            help="Opt-in atom-count scaling of the SCF density threshold: "
+            "each supercell gets scf_thr = scf_thr_per_atom × N_atom (no "
+            "floor/cap), e.g. 1e-6 → 1.6e-5 at 16 atoms, 4.3e-4 at 432. "
+            "Omitted = use the SCF base preset unchanged; an explicit "
+            "per-cell scf_thr still wins over the formula. Set from "
+            "parameters/supercell.yml (protocol layer).",
+        )
 
         spec.output("output_parameters", valid_type=orm.Dict, required=True)
+
+        spec.input(
+            "memory_check",
+            valid_type=orm.Dict,
+            required=False,
+            help="Optional LCAO memory preflight. When set, every supercell "
+            "is estimated before submission and the work chain aborts with "
+            'ERROR_MEMORY_ESTIMATE if it cannot fit. Keys: "orbitals_per_atom" '
+            '(int) or "electron_config" (str, e.g. "4s2p2d2f1g"), '
+            '"valence_electrons" (default 14), "n_matrices" (default 3: H, S, '
+            'DMK), "memory_per_node_gb"; exceeding '
+            '"max_fraction" (default 0.8) of that budget aborts. Without '
+            '"memory_per_node_gb" the estimate is only reported.',
+        )
 
         spec.outline(
             cls.generate_supercells,
@@ -190,6 +226,12 @@ class SupercellScfWorkChain(WorkChain):
         spec.exit_code(0, "SUCCESS", "All supercell SCFs finished OK.")
         spec.exit_code(300, "ERROR_CHILD", "A supercell SCF child failed.")
         spec.exit_code(305, "ERROR_PARSER", "Failed to parse a supercell total energy.")
+        spec.exit_code(
+            306,
+            "ERROR_MEMORY_ESTIMATE",
+            "The dense LCAO matrices of a supercell do not fit into the "
+            "requested node memory.",
+        )
 
     # ------------------------------------------------------------------
     # Outline steps
@@ -203,6 +245,8 @@ class SupercellScfWorkChain(WorkChain):
             return self.exit_codes.ERROR_PARSER
 
         cells = []
+        memory_check = self.inputs.get("memory_check", None)
+        memory_settings = memory_check.get_dict() if memory_check is not None else None
         for idx, entry in enumerate(supercells):
             matrix = entry.get("matrix")
             if matrix is None or len(matrix) != 3:
@@ -210,6 +254,11 @@ class SupercellScfWorkChain(WorkChain):
                 continue
             label = str(entry.get("label") or f"cell{idx}")
             structure = make_supercell_structure(self.inputs.structure, matrix)
+            natoms = len(structure.sites)
+            if memory_settings is not None:
+                exit_code = self._check_memory(label, natoms, memory_settings)
+                if exit_code is not None:
+                    return exit_code
             cells.append(
                 {
                     "idx": idx,
@@ -219,13 +268,53 @@ class SupercellScfWorkChain(WorkChain):
                     "structure": structure,
                 }
             )
-            self.report(
-                f"supercell {label}: {len(structure.sites)} atoms, " f"matrix {matrix}"
-            )
+            self.report(f"supercell {label}: {natoms} atoms, " f"matrix {matrix}")
 
         if not cells:
             return self.exit_codes.ERROR_PARSER
         self.ctx.cells = cells
+        return None
+
+    def _check_memory(self, label, natoms, settings):
+        """Report the LCAO memory estimate of one supercell and abort if it cannot fit.
+
+        Dense ``NLOCAL x NLOCAL`` matrices grow quadratically with the cell,
+        so a supercell ladder that is affordable at 1000 atoms is hopeless at
+        8000. Estimating the footprint before submitting keeps the cluster
+        from spending an hour on a job that can only be killed by the OOM
+        killer (see :mod:`aiida_uranium_workflow.utils.lcao_memory`).
+        """
+        norb = settings.get("orbitals_per_atom")
+        if norb is None:
+            electron_config = settings.get("electron_config")
+            if electron_config is None:
+                raise ValueError(
+                    "memory_check needs either 'orbitals_per_atom' or 'electron_config'"
+                )
+            norb = orbitals_per_atom(electron_config)
+
+        estimate = estimate_lcao_memory(
+            natoms,
+            int(norb),
+            valence_electrons=int(
+                settings.get("valence_electrons", DEFAULT_VALENCE_ELECTRONS)
+            ),
+            n_matrices=int(settings.get("n_matrices", DEFAULT_N_MATRICES)),
+        )
+        self.report(f"memory estimate {label}: {estimate.summary()}")
+
+        memory_per_node_gb = settings.get("memory_per_node_gb")
+        if memory_per_node_gb is None:
+            return None
+
+        max_fraction = float(settings.get("max_fraction", 0.8))
+        if estimate.exceeds(float(memory_per_node_gb), max_fraction):
+            self.report(
+                f"ERROR supercell {label} needs {format_bytes(estimate.total_bytes)} "
+                f"for the LCAO matrices, more than {max_fraction:.0%} of the "
+                f"{float(memory_per_node_gb):.0f} GB requested per node: refusing to submit"
+            )
+            return self.exit_codes.ERROR_MEMORY_ESTIMATE
         return None
 
     def submit_scfs(self):
@@ -264,6 +353,15 @@ class SupercellScfWorkChain(WorkChain):
         for key in _SCF_OVERRIDE_KEYS:
             if key in entry:
                 pinput[key] = entry[key]
+        # Opt-in ``scf_thr = k × N_atom`` scaling (same rule as the defect
+        # WorkChain). Applied after the per-cell overrides and skipped when
+        # the entry pinned ``scf_thr`` itself — an explicit value always
+        # wins over the formula. Only touch ``structure.sites`` when the
+        # switch is actually on (unit tests pass a bare object).
+        if self._scf_thr_per_atom() is not None:
+            thr = self._effective_scf_thr(len(cell["structure"].sites), entry)
+            if thr is not None:
+                pinput["scf_thr"] = thr
         abacus["parameters"] = orm.Dict(dict=params)
         abacus["structure"] = cell["structure"]
         child_inputs["abacus"] = abacus
@@ -293,6 +391,38 @@ class SupercellScfWorkChain(WorkChain):
 
         child_inputs["metadata"] = {"label": f"supercell_{cell['label']}"}
         return child_inputs
+
+    # ------------------------------------------------------------------
+    # scf_thr = k × N_atom (opt-in)
+    # ------------------------------------------------------------------
+
+    def _scf_thr_per_atom(self):
+        """Return the ``scf_thr = k × N_atom`` coefficient, or ``None``.
+
+        ``None`` (key absent — the default) leaves the SCF base preset in
+        charge. Guarded with ``getattr`` so the unit tests can call
+        :meth:`_scf_inputs_for` on a non-instantiated WorkChain.
+        """
+        inputs = getattr(self, "inputs", None)
+        if inputs is None or "scf_thr_per_atom" not in inputs:
+            return None
+        return float(inputs.scf_thr_per_atom.value)
+
+    def _effective_scf_thr(self, n_atoms: int, entry=None):
+        """Effective ``scf_thr`` of a cell with ``n_atoms`` atoms (or None).
+
+        ``scf_thr = k × N_atom`` with no floor or cap; an explicit
+        per-cell ``scf_thr`` in the supercell entry always wins. Returns
+        ``None`` when the switch is off (the report prints ``—``).
+        """
+        per_atom = self._scf_thr_per_atom()
+        if per_atom is None:
+            return None
+        explicit = (entry or {}).get("scf_thr")
+        if explicit is not None:
+            return float(explicit)
+        # ``.12g`` keeps 1e-6 × 432 at 0.000432 rather than 0.00043200000000000006.
+        return float(f"{per_atom * n_atoms:.12g}")
 
     def inspect_scfs(self):
         """Record which supercell SCFs failed, then keep going.
@@ -352,6 +482,9 @@ class SupercellScfWorkChain(WorkChain):
                 "energy_per_atom_units": "eV/atom",
                 "time_s": summary.get("time_s"),
                 "scf_steps": summary.get("scf_steps"),
+                # Effective scf_thr actually handed to the child (None when
+                # the scf_thr_per_atom switch is off — the report prints —).
+                "scf_thr": self._effective_scf_thr(natoms, cell.get("entry")),
                 "scf_pk": child.pk,
                 "status": "ok" if energy is not None else "failed",
                 "exit_status": getattr(child, "exit_status", None),

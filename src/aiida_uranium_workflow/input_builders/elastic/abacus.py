@@ -91,6 +91,16 @@ class AbacusElasticAdapter(SoftwareAdapter):
         child_relax = elastic_proto.get("child_relax")
         if child_relax:
             inputs["child_relax_settings"] = orm.Dict(dict=child_relax)
+        # Auto-recovery of the hard ε6 cells (their inner SCF oscillates with
+        # ABACUS' default mixing and used to abort the whole workflow):
+        # the WorkChain re-submits a failed strained cell with the
+        # ``retry_parameters`` SCF overrides, then fits whatever is left.
+        inputs["retry_failed"] = orm.Bool(elastic_proto.get("retry_failed", True))
+        inputs["max_retries"] = orm.Int(elastic_proto.get("max_retries", 1))
+        retry_parameters = elastic_proto.get("retry_parameters")
+        if retry_parameters:
+            inputs["retry_parameters"] = orm.Dict(dict=retry_parameters)
+        inputs["allow_missing"] = orm.Bool(elastic_proto.get("allow_missing", True))
         return inputs
 
     def _prepare_workflow_inputs(self):

@@ -62,12 +62,23 @@ class FleurDefectsWorkChain(DefectsWorkChainBase):
     # Backend hooks
     # ------------------------------------------------------------------
 
-    def _wc_cls(self):
-        return _FleurRelaxWorkChain if self._mode() == "relax" else _FleurScfWorkChain
+    def _wc_cls(self, mode: str | None = None):
+        """relax → ``fleur.relax``; scf → ``fleur.scf``.
+
+        ``mode`` is the per-leg mode: the host leg of a relax WorkChain is
+        submitted as a plain SCF (see ``DefectsWorkChainBase._modes``).
+        """
+        mode = mode or self._mode()
+        return _FleurRelaxWorkChain if mode == "relax" else _FleurScfWorkChain
 
     def _make_calc_inputs(
-        self, structure, label: str, kpoints=None, scf_overrides=None
+        self, structure, label: str, *, kpoints=None, scf_overrides=None,
+        defect_center=None, mode=None
     ) -> Dict[str, Any]:
+        # ``defect_center`` is accepted for the shared base-class call; the
+        # FLEUR backend does not implement selective (near-defect only)
+        # relaxation yet — ``selective_relax_radius`` is ignored here.
+        mode = mode or self._mode()
         if kpoints is not None:
             raise ValueError(
                 "per-cell 'kpoints_mesh'/'kpoints_distance' is only supported "
@@ -83,7 +94,7 @@ class FleurDefectsWorkChain(DefectsWorkChainBase):
             )
         base = dict(self.inputs.base) if "base" in self.inputs else {}
 
-        if self._mode() == "relax":
+        if mode == "relax":
             # fleur.relax: SCF base under the ``scf`` namespace, relax
             # settings in the top-level ``wf_parameters`` (the plugin
             # defaults to relaxation_type='atoms' — positions only).
@@ -105,6 +116,9 @@ class FleurDefectsWorkChain(DefectsWorkChainBase):
             relax_wf: Dict[str, Any] = {}
             if "relax_settings" in self.inputs:
                 relax_wf.update(self.inputs.relax_settings.get_dict())
+            # selective relaxation is ABACUS-only for now — drop the key so
+            # the FLEUR wf_parameters validation does not see it.
+            relax_wf.pop("selective_relax_radius", None)
             inputs: Dict[str, Any] = {
                 "scf": scf,
                 "wf_parameters": orm.Dict(dict=relax_wf),
@@ -125,13 +139,19 @@ class FleurDefectsWorkChain(DefectsWorkChainBase):
 
         inputs["metadata"] = {
             "label": f"defects_{label}",
-            "description": f"{label.capitalize()} cell ({self._mode()})",
+            "description": f"{label.capitalize()} cell ({mode})",
         }
         return inputs
 
-    def _read_energy(self, workchain) -> float:
-        """Total energy (eV) of a finished FLEUR child."""
-        if self._mode() == "relax":
+    def _read_energy(self, workchain, mode: str | None = None) -> float:
+        """Total energy (eV) of a finished FLEUR child.
+
+        ``mode`` is the mode the child actually ran in — the host leg of a
+        relax WorkChain ran an SCF, so its energy must be read from
+        ``output_scf_wc_para`` rather than ``output_relax_wc_para``.
+        """
+        mode = mode or self._mode()
+        if mode == "relax":
             para = workchain.outputs.output_relax_wc_para.get_dict()
             # aiida-fleur already converts to eV.
             return float(para["last_energy"])

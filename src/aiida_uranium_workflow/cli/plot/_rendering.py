@@ -134,6 +134,61 @@ def _kpoint_x(kpoints: np.ndarray) -> np.ndarray:
     return np.arange(len(kpoints))
 
 
+def _per_atom_natoms(spec: PlotSpec, data):
+    """Atom count a DOS / PDOS curve is divided by, or ``None``.
+
+    ``spec.figure.natoms`` always wins (needed when auto-detection fails);
+    otherwise the number of atoms of the cell the WorkChain ran on is used
+    — the **primitive** cell for the band WorkChains, see
+    :func:`aiida_uranium_workflow.utils.plot.extract._natoms_from_workchain`.
+    """
+    natoms = spec.figure.natoms or getattr(data, "natoms", None)
+    return float(natoms) if natoms else None
+
+
+def _per_atom_scales(flat, spec: PlotSpec):
+    """Per-series divisor for ``per_atom`` plots (``None`` → cell-total).
+
+    ``per_atom`` is on by default, but a node whose atom count cannot be
+    determined must not make the plot fail: the whole figure then falls
+    back to the cell-total DOS (``eV⁻¹``) and says so on stderr, so the
+    unit on the axis always matches the curves.
+    """
+    if not spec.figure.per_atom:
+        return None
+    scales = [_per_atom_natoms(spec, item[0]) for item in flat]
+    missing = [
+        f"{item[1]}/{item[2]} (pk={getattr(item[0], 'workchain_pk', '?')})"
+        for item, scale in zip(flat, scales)
+        if scale is None
+    ]
+    if missing:
+        print(
+            f"[plot-{spec.mode}] WARNING: per_atom is on but the atom count "
+            f"is unknown for {', '.join(missing)} — plotting the cell-total "
+            f"DOS instead. Set \"natoms\": N in the figure block (or pass "
+            f"--natoms N) to normalise.",
+            file=sys.stderr,
+        )
+        return None
+    return scales
+
+
+def _ylabel(spec: PlotSpec, default: str) -> str:
+    """The y-axis label: explicit ``figure.ylabel`` wins, with one exception.
+
+    Older spec files carry a bare ``"ylabel": "DOS"`` / ``"PDOS"`` (no
+    unit). Such a label would silently hide the unit the renderer
+    actually used (``eV⁻¹`` or ``eV⁻¹ atom⁻¹``), so exactly those two bare
+    words are replaced by the unit-bearing default of the current mode.
+    Any other custom label is used verbatim.
+    """
+    ylabel = (spec.figure.ylabel or "").strip()
+    if not ylabel or ylabel in ("DOS", "PDOS"):
+        return default
+    return spec.figure.ylabel
+
+
 # ---------------------------------------------------------------------------
 # Per-mode renderers
 # ---------------------------------------------------------------------------
@@ -207,7 +262,15 @@ def _render_band(ax, flat, spec: PlotSpec) -> None:
 
 
 def _render_dos(ax, flat, spec: PlotSpec) -> None:
-    """Render every (data, backend, label) onto ``ax`` with its own color."""
+    """Render every (data, backend, label) onto ``ax`` with its own color.
+
+    With ``figure.per_atom`` (the default) the curves are divided by the
+    atom count of the cell the DOS was computed in, so the y-axis is
+    ``eV⁻¹ atom⁻¹`` (the convention used in most papers) instead of the
+    cell-total ``eV⁻¹``.
+    """
+    scales = _per_atom_scales(flat, spec)
+    per_atom = scales is not None
     for series_index, (data, backend, label) in enumerate(flat):
         series_color = _PALETTE[series_index % len(_PALETTE)]
         x = (
@@ -215,13 +278,17 @@ def _render_dos(ax, flat, spec: PlotSpec) -> None:
             if spec.figure.zero_to_efermi
             else data.energy
         )
-        ax.plot(x, data.total, color=series_color, lw=1.1,
+        y = data.total / scales[series_index] if per_atom else data.total
+        ax.plot(x, y, color=series_color, lw=1.1,
                 label=f"{backend}/{label}")
 
     if spec.figure.zero_to_efermi:
         ax.axvline(0.0, color="red", lw=0.6, ls=":", alpha=0.6)
     ax.set_xlabel(spec.figure.xlabel or "E - E_F (eV)")
-    ax.set_ylabel(spec.figure.ylabel or "DOS (1/eV)")
+    default_ylabel = (
+        "DOS (eV$^{-1}$ atom$^{-1}$)" if per_atom else "DOS (1/eV)"
+    )
+    ax.set_ylabel(_ylabel(spec, default_ylabel))
 
     if spec.figure.xlim:
         ax.set_xlim(spec.figure.xlim[0], spec.figure.xlim[1])
@@ -282,7 +349,13 @@ def _render_pdos(ax, flat, spec: PlotSpec) -> None:
     and its ``total`` is the same colour as a thick solid line. Two
     series (e.g. ABACUS vs FLEUR) therefore stay clearly distinguishable
     even where their DOS look alike.
+
+    With ``figure.per_atom`` (the default) every curve (orbitals and
+    total) is divided by the atom count of the cell the PDOS was computed
+    in, giving ``eV⁻¹ atom⁻¹``.
     """
+    scales = _per_atom_scales(flat, spec)
+    per_atom = scales is not None
     for series_index, (data, backend, label, orbitals) in enumerate(flat):
         series_color = _PALETTE[series_index % len(_PALETTE)]
         x = (
@@ -290,22 +363,26 @@ def _render_pdos(ax, flat, spec: PlotSpec) -> None:
             if spec.figure.zero_to_efermi
             else data.energy
         )
+        scale = scales[series_index] if per_atom else 1.0
         chosen = [o for o in (orbitals or list(data.orbitals)) if o in data.orbitals]
         for orb in chosen:
             ax.plot(
-                x, data.orbitals[orb],
+                x, data.orbitals[orb] / scale,
                 color=series_color,
                 ls=_ORBITAL_LINESTYLES.get(orb, "-"),
                 lw=1.0, alpha=0.85,
                 label=f"{backend}/{label} {orb}",
             )
-        ax.plot(x, data.total, color=series_color, lw=1.8, ls="-",
+        ax.plot(x, data.total / scale, color=series_color, lw=1.8, ls="-",
                 label=f"{backend}/{label} total")
 
     if spec.figure.zero_to_efermi:
         ax.axvline(0.0, color="red", lw=0.6, ls=":", alpha=0.6)
     ax.set_xlabel(spec.figure.xlabel or "E - E_F (eV)")
-    ax.set_ylabel(spec.figure.ylabel or "PDOS (1/eV)")
+    default_ylabel = (
+        "PDOS (eV$^{-1}$ atom$^{-1}$)" if per_atom else "PDOS (1/eV)"
+    )
+    ax.set_ylabel(_ylabel(spec, default_ylabel))
 
     if spec.figure.xlim:
         ax.set_xlim(spec.figure.xlim[0], spec.figure.xlim[1])

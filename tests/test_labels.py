@@ -147,6 +147,40 @@ class TestFormatVaspConvergenceLabel:
         )
 
 
+class TestFormatVaspConvergenceSweepLabel:
+    """The ``encut``-first gather key (distinct from the metadata label)."""
+
+    def test_spacing(self):
+        from aiida_uranium_workflow.utils.labels import (
+            format_vasp_convergence_sweep_label,
+        )
+
+        assert (
+            format_vasp_convergence_sweep_label(300, 0.0191)
+            == "encut_300_kpoints_spacing_0_0191"
+        )
+
+    def test_mesh(self):
+        from aiida_uranium_workflow.utils.labels import (
+            format_vasp_convergence_sweep_label,
+        )
+
+        assert (
+            format_vasp_convergence_sweep_label(400, (7, 7, 7))
+            == "encut_400_kpoints_7x7x7"
+        )
+
+    def test_float_encut_matches_gather_format(self):
+        """Byte-identical to the formula the gather used inline before."""
+        from aiida_uranium_workflow.utils.labels import (
+            format_vasp_convergence_sweep_label,
+        )
+
+        encut, spacing = 450.0, 0.0239
+        legacy = f"encut_{encut}_kpoints_spacing_{spacing}".replace(".", "_")
+        assert format_vasp_convergence_sweep_label(encut, spacing) == legacy
+
+
 class TestFormatMagmomLabel:
     """Magmom labels cover ABACUS nested list and VASP mapping dict."""
 

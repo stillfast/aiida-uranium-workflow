@@ -223,7 +223,17 @@ class ConfigLoader:
 
     def _load_protocol_entries(self, entry) -> list[tuple[str, dict[str, Any]]]:
         """Return ``[(preset_name, raw_preset_table), ...]`` for every
-        requested protocol preset (single name or list)."""
+        requested protocol preset (single name or list).
+
+        A requested name missing from an existing protocol file is dropped
+        **loudly**: the workflow then runs with an empty protocol (the
+        documented fallback for workflows whose backend presets carry
+        everything), but a typo in ``input.json`` would otherwise surface
+        only as a backend-specific parser error much later, e.g.::
+
+            ValueError: Protocol must either carry a per-backend section
+            (abacus, vasp) or a shared smear_list / sigma_list pair
+        """
         if entry.protocol_file is None:
             return []
         names = self._protocol_names(entry)
@@ -231,6 +241,17 @@ class ConfigLoader:
         if not protocol_path.is_file():
             return []
         table = read_yaml(protocol_path)
+        missing = [name for name in names if name not in table]
+        if missing:
+            import warnings
+
+            warnings.warn(
+                f"protocol preset(s) {missing!r} not found in {protocol_path} "
+                f"(available: {sorted(table)}); falling back to an empty "
+                "protocol — check the 'parameters' section of "
+                f"{self.input_json_path}",
+                stacklevel=2,
+            )
         return [(name, table[name]) for name in names if name in table]
 
     def _parse_protocol(self, protocol: dict[str, Any], entry) -> dict[str, Any]:

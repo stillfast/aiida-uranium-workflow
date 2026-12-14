@@ -438,6 +438,13 @@ def render_overview_table(
     ``output_params`` is the workflow's output_parameters dict; the
     energy map is auto-detected as ``final_energy`` → ``total_energy``.
     Empty tables collapse to ``""`` (the caller skips the section).
+
+    When the caller also supplies a ``child_pk`` map
+    (``{label: pk}`` — see :func:`pair_status_labels_with_pks`), a
+    ``pk`` column is inserted right after ``label`` so every row can be
+    traced back to its AiiDA node. Without that map the table keeps its
+    historical shape, so legacy outputs and unrelated reports render
+    exactly as before.
     """
     energy_map = output_params.get("final_energy") or output_params.get(
         "total_energy"
@@ -448,6 +455,9 @@ def render_overview_table(
     time_map = output_params.get("wall_time_seconds") or {}
     steps_map = output_params.get("scf_steps") or {}
     status_map = output_params.get("status") or {}
+    pk_map = output_params.get("child_pk")
+    if not isinstance(pk_map, Mapping):
+        pk_map = {}
 
     def _cell(mapping: Mapping[str, Any], key: str) -> str:
         value = mapping.get(key)
@@ -455,15 +465,28 @@ def render_overview_table(
             return "—"
         return format_scalar(value, fmt="%.6f")
 
-    lines = [
-        "| label | energy (eV) | time (s) | scf steps | exit |",
-        "| --- | --- | --- | --- | --- |",
-    ]
+    def _pk_cell(label: str) -> str:
+        value = pk_map.get(label)
+        if value is None:
+            return "—"
+        return str(int(value))
+
+    if pk_map:
+        lines = [
+            "| label | pk | energy (eV) | time (s) | scf steps | exit |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    else:
+        lines = [
+            "| label | energy (eV) | time (s) | scf steps | exit |",
+            "| --- | --- | --- | --- | --- |",
+        ]
     for label in energy_map:
         exit_val = status_map.get(label)
         exit_str = "—" if exit_val is None else str(int(exit_val))
+        pk_str = f"{_pk_cell(label)} | " if pk_map else ""
         lines.append(
-            f"| {label} | {_cell(energy_map, label)} | "
+            f"| {label} | {pk_str}{_cell(energy_map, label)} | "
             f"{_cell(time_map, label)} | {_cell(steps_map, label)} | "
             f"{exit_str} |"
         )

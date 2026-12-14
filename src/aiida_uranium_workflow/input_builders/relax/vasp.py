@@ -17,13 +17,13 @@ reads the same for every backend; the translation to aiida-vasp's
     test:
       abacus:
         relax_type: volume
-        force_cutoff: 0.05
+        force_cutoff: 0.005
         ...
       vasp:
         relax_type: volume             # -> positions/shape/volume dof (ISIF=7)
         relax_method: cg               # -> algo (IBRION=2)
         max_ionic_steps: 50            # -> steps (INCAR NSW)
-        force_cutoff: 0.05             # eV/Å -> force_cutoff (EDIFFG = -0.05)
+        force_cutoff: 0.005            # eV/Å -> force_cutoff (EDIFFG = -0.005)
         meta_convergence: true         # -> convergence_on
         volume_convergence: 0.01       # relative |ΔV|/V0 -> absolute Å³
         max_meta_convergence_iterations: 5   # -> convergence_max_iterations
@@ -193,11 +193,24 @@ def relax_settings_from_protocol(
         convergence_volume = volume_convergence * V_initial
     """
     block = dict(block or {})
+    # Native RelaxOptions keys may be written DIRECTLY in the ``vasp`` block
+    # (``double_relax_mode``, ``reuse``, ``perform``, ``residual_forces_check``
+    # ...): users reasonably expect that, since ``relax_settings`` is just the
+    # same dict spelled one level deeper. Fold them into ``relax_settings``
+    # instead of rejecting the block; an explicit ``relax_settings`` mapping
+    # still wins on conflicts. Keys that the protocol translates itself
+    # (``force_cutoff``, ``convergence_positions``, ...) are excluded here so
+    # their dedicated handling keeps applying.
+    native_keys = (set(_relax_options_fields() or ()) - PROTOCOL_KEYS) & set(block)
+    native_settings = {key: block.pop(key) for key in native_keys}
     unknown = sorted(set(block) - PROTOCOL_KEYS)
     if unknown:
         raise ValueError(
             f"relax protocol (vasp): unknown key(s) {unknown}; the vasp "
-            f"block accepts {', '.join(sorted(PROTOCOL_KEYS))}"
+            f"block accepts {', '.join(sorted(PROTOCOL_KEYS))} plus any "
+            f"VaspRelaxWorkChain RelaxOptions field (e.g. double_relax_mode, "
+            f"reuse, residual_forces_check) — or put them under "
+            f"'relax_settings'"
         )
 
     raw = block.get("relax_settings") or {}
@@ -206,7 +219,9 @@ def relax_settings_from_protocol(
             "relax protocol (vasp): 'relax_settings' must be a mapping of "
             f"VaspRelaxWorkChain RelaxOptions, got {type(raw).__name__}"
         )
-    raw = dict(raw)
+    # Native keys given at the block level are the weakest: an explicit
+    # ``relax_settings`` entry for the same field wins.
+    raw = {**native_settings, **dict(raw)}
 
     relax_type = block.get("relax_type")
     if relax_type is None:
@@ -380,6 +395,17 @@ class VaspRelaxAdapter(SoftwareAdapter):
             # ``vasp`` namespace, whose ``calc`` namespace carries the
             # CalcJob's scheduler options.
             vasp["calc"] = {"metadata": {"options": options}}
+        # aiida-vasp's CalcJob always copies WAVECAR/CHGCAR from the restart
+        # folder when a ``restart_folder`` is present (``reuse: true`` makes
+        # ``vasp.relax`` attach one to the FINAL single-point too) and reads
+        # ``self.inputs.settings`` unconditionally there
+        # (``calcs/base.py::remote_copy_restart_folder``). A static without a
+        # ``settings`` input then excepts at upload with
+        # ``AttributeError: 'AttributesFrozendict' object has no attribute
+        # 'settings'``. Shipping an (empty) settings Dict keeps the restart
+        # copy working; the plugin merges its own ``parser_settings`` into it.
+        vasp.setdefault("settings", orm.Dict(dict={}))
+
         if "kpoints_spacing" in entry:
             vasp["kpoints_spacing"] = orm.Float(float(entry["kpoints_spacing"]))
         elif "kpoints_mesh" in entry:

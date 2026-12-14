@@ -162,6 +162,23 @@ def main(argv: List[str] | None = None) -> int:
              "both structures (Fermi–Dirac weight > 0.5; SSSP max_diff "
              "semantics).",
     )
+    parser.add_argument(
+        "--per-atom", dest="per_atom", action="store_true", default=None,
+        help="dos / pdos: divide the curves by the atom count so the "
+             "y-axis is eV^-1 atom^-1 instead of eV^-1. This is the "
+             "DEFAULT (the flag only re-enables it when the spec says "
+             "figure.per_atom = false).",
+    )
+    parser.add_argument(
+        "--no-per-atom", dest="per_atom", action="store_false", default=None,
+        help="dos / pdos: plot the cell-total DOS (eV^-1) instead of the "
+             "per-atom one.",
+    )
+    parser.add_argument(
+        "--natoms", type=int, default=None,
+        help="dos / pdos: pin the atom count the curves are divided by "
+             "instead of auto-detecting it (overrides figure.natoms).",
+    )
     args = parser.parse_args(argv)
 
     if (args.which or []) and not args.output_json:
@@ -189,6 +206,13 @@ def main(argv: List[str] | None = None) -> int:
 
         if args.no_combined:
             spec.is_combined = False
+
+        # dos / pdos: CLI overrides for the per-atom normalisation
+        # (per_atom is ON by default, so None = keep the spec's value).
+        if args.per_atom is not None:
+            spec.figure.per_atom = bool(args.per_atom)
+        if args.natoms is not None:
+            spec.figure.natoms = args.natoms
 
         if args.which:
             try:

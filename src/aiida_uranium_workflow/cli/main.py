@@ -717,6 +717,15 @@ def _plot(args) -> int:
         try:
             spec = load_spec(spec_path)
             mode = getattr(spec, "mode", None)
+            # dos / pdos: CLI overrides for the per-atom normalisation
+            # (``figure.per_atom`` / ``figure.natoms`` in the spec).
+            # ``per_atom`` is ON by default, so ``args.per_atom`` is a
+            # tri-state: None = keep the spec's value.
+            if mode in ("dos", "pdos"):
+                if getattr(args, "per_atom", None) is not None:
+                    spec.figure.per_atom = bool(args.per_atom)
+                if getattr(args, "natoms", None) is not None:
+                    spec.figure.natoms = int(args.natoms)
             if mode == "phonon":
                 paths = render_phonon_spec(spec, out_dir)
             elif mode == "band_compare":

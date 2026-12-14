@@ -32,7 +32,11 @@ class VaspMagmomAdapter(SoftwareAdapter):
         inputs: dict[str, Any] = {
             "code": orm.load_code(self.code_label),
             "structure": structure,
-            "parameters": {"incar": incar},
+            # ``vasp.v2.vasp`` types this port as ``orm.Dict`` (the spec is
+            # re-exposed by VaspMagmomWorkChain), so a plain dict is rejected
+            # at submit-time port validation. Same wrapping as the smear
+            # adapter.
+            "parameters": orm.Dict(dict={"incar": incar}),
             "potential_family": orm.Str(entry["potential_family"]),
             "potential_mapping": orm.Dict(dict=entry["potential_mapping"]),
             "calc": {"metadata": {"options": options} if options else {}},
@@ -86,13 +90,14 @@ class VaspMagmomAdapter(SoftwareAdapter):
             validate_structure_seeds(
                 magmom_per_atom_list,
                 structure,
-                field="vasp.magmom_per_atom_list",
+                field="magmom_per_atom_list",
                 backend="vasp",
             )
             inputs["magmom_per_atom_list"] = orm.List(list=magmom_per_atom_list)
         elif magmom_mapping_list:
             inputs["magmom_list"] = orm.List(list=magmom_mapping_list)
 
+        self._inject_ldau_mapping(inputs)
         self._inject_options(inputs, options)
 
         return self.AdaptedInputs(

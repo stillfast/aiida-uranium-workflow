@@ -5,7 +5,10 @@ from aiida.engine import calcfunction, WorkChain
 from aiida.plugins import WorkflowFactory
 from itertools import product
 
-from aiida_uranium_workflow.utils.labels import format_vasp_convergence_label
+from aiida_uranium_workflow.utils.labels import (
+    format_vasp_convergence_label,
+    format_vasp_convergence_sweep_label,
+)
 
 ChildWorkChain = WorkflowFactory("vasp.v2.vasp")
 
@@ -27,6 +30,7 @@ class VaspConvergenceWorkChain(WorkChain):
                 "parameters",
                 "potential_family",
                 "potential_mapping",
+                "ldau_mapping",
                 "calc",
             ],
         )
@@ -172,6 +176,24 @@ class VaspConvergenceWorkChain(WorkChain):
             return self.exit_codes.ERROR_CHILD
 
 
+def _sweep_label(child, encut):
+    """Report key for one child: ``encut_*_kpoints_spacing_*`` (or mesh form).
+
+    Delegates to :func:`format_vasp_convergence_sweep_label` so the label
+    format has exactly one definition — the reports index every row by
+    this string.
+    """
+    if hasattr(child.inputs, "kpoints_spacing"):
+        return format_vasp_convergence_sweep_label(
+            encut, child.inputs.kpoints_spacing.value
+        )
+    if hasattr(child.inputs, "kpoints"):
+        return format_vasp_convergence_sweep_label(
+            encut, child.inputs.kpoints.get_kpoints_mesh()[0]
+        )
+    return None
+
+
 @calcfunction
 def parse_and_gather_convergence_results(child_pks, kpoints_mode=None):
     """通过 calcfunction 将原始文件解析过程记录在 Provenance Graph 中。"""
@@ -193,14 +215,8 @@ def parse_and_gather_convergence_results(child_pks, kpoints_mode=None):
             param_dict = child.inputs.parameters.get_dict()
             incar = param_dict.get("incar", {})
             encut = incar.get("encut")
-            if hasattr(child.inputs, "kpoints_spacing"):
-                kpoints_val = child.inputs.kpoints_spacing.value
-                label = f"encut_{encut}_kpoints_spacing_{kpoints_val}".replace(".", "_")
-            elif hasattr(child.inputs, "kpoints"):
-                kpoints_mesh = child.inputs.kpoints.get_kpoints_mesh()[0]
-                kpoints_str = "x".join(str(k) for k in kpoints_mesh)
-                label = f"encut_{encut}_kpoints_{kpoints_str}".replace(".", "_")
-            else:
+            label = _sweep_label(child, encut)
+            if label is None:
                 continue
             status[label] = (
                 int(child.exit_status)
@@ -212,14 +228,8 @@ def parse_and_gather_convergence_results(child_pks, kpoints_mode=None):
         incar = param_dict.get("incar", {})
         encut = incar.get("encut")
 
-        if hasattr(child.inputs, "kpoints_spacing"):
-            kpoints_val = child.inputs.kpoints_spacing.value
-            label = f"encut_{encut}_kpoints_spacing_{kpoints_val}".replace(".", "_")
-        elif hasattr(child.inputs, "kpoints"):
-            kpoints_mesh = child.inputs.kpoints.get_kpoints_mesh()[0]
-            kpoints_str = "x".join(str(k) for k in kpoints_mesh)
-            label = f"encut_{encut}_kpoints_{kpoints_str}".replace(".", "_")
-        else:
+        label = _sweep_label(child, encut)
+        if label is None:
             continue
 
         # Unified parser: energy / wall-time / natoms in one call.

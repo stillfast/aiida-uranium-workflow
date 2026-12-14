@@ -77,6 +77,21 @@ class AbacusSupercellAdapter(SoftwareAdapter):
 
         # Supercell protocol from the workflow protocol's ``abacus`` block.
         proto = dict(self.workflow_data.get("abacus", {}) or {})
+
+        # Every adapter-level switch belongs *inside* the ``abacus`` block, next
+        # to ``supercells``. A key written one level up is silently ignored:
+        # ``test_nums_large`` once carried ``scf_thr_per_atom`` at the top level,
+        # the 23 h 14x14x14 run fell back to the base ``scf_thr`` and the SCF
+        # oscillated instead of converging. Refuse such a preset instead of
+        # silently using the wrong threshold.
+        stray = sorted(set(self.workflow_data) - {"abacus"})
+        if stray:
+            raise ValueError(
+                f"unknown key(s) {stray} at the top level of the supercell "
+                "protocol; put switches such as 'scf_thr_per_atom' inside the "
+                "'abacus' block, next to 'supercells'"
+            )
+
         supercells = proto.get("supercells") or []
         if not supercells:
             raise ValueError(
@@ -89,6 +104,17 @@ class AbacusSupercellAdapter(SoftwareAdapter):
             "base": base,
             "supercell_parameters": orm.Dict(dict={"supercells": supercells}),
         }
+        # Opt-in precision switch: scf_thr = k × N_atom per supercell.
+        # Protocol-level key (parameters/supercell.yml) — never an ABACUS
+        # INPUT keyword, so it must not travel inside ``base.parameters``.
+        if proto.get("scf_thr_per_atom") is not None:
+            inputs["scf_thr_per_atom"] = orm.Float(float(proto["scf_thr_per_atom"]))
+        # Optional LCAO memory preflight (protocol-level key, never an
+        # ABACUS INPUT keyword): the dense NLOCAL² matrices grow fast, so
+        # a cell that cannot fit into the node is rejected before it is
+        # submitted instead of being killed by the OOM killer.
+        if proto.get("memory_check") is not None:
+            inputs["memory_check"] = orm.Dict(dict=dict(proto["memory_check"]))
         return inputs
 
     def _prepare_workflow_inputs(self):

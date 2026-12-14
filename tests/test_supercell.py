@@ -127,6 +127,55 @@ class TestAdapter:
         err = SupercellScfWorkChain.spec().inputs.validate(inputs)
         assert err is None, f"spec validation failed: {err}"
 
+    def test_memory_check_becomes_a_workchain_input(
+        self, aiida_profile, aiida_localhost
+    ):
+        """Protocol ``memory_check`` → WorkChain input, not an ABACUS keyword."""
+        from aiida import orm
+        from ase.build import bulk
+
+        computer = aiida_localhost
+        orm.InstalledCode(
+            label="supercell_mem_abacus",
+            computer=computer,
+            filepath_executable="/bin/true",
+        ).store()
+
+        adapter = AbacusSupercellAdapter(
+            code_label=f"supercell_mem_abacus@{computer.label}",
+            software_params={
+                "parameters": {"input": {"nspin": 1}},
+                "kpoints_mesh": [11, 11, 11],
+                "pseudo_family": "sg15_sz",
+            },
+            metadata={},
+            workflow_data={
+                "abacus": {
+                    "supercells": [
+                        {"matrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                         "label": "1x1x1", "kpoints_mesh": [11, 11, 11]},
+                    ],
+                    "memory_check": {
+                        "electron_config": "4s2p2d2f1g",
+                        "memory_per_node_gb": 1500,
+                    },
+                }
+            },
+            extra_codes={},
+        )
+        structure = orm.StructureData(ase=bulk("U", "bcc", a=3.45))
+        inputs = adapter._build_workchain_inputs(structure)
+
+        assert inputs["memory_check"].get_dict() == {
+            "electron_config": "4s2p2d2f1g",
+            "memory_per_node_gb": 1500,
+        }
+        assert "memory_check" not in inputs["base"]["abacus"][
+            "parameters"
+        ].get_dict()["input"]
+        err = SupercellScfWorkChain.spec().inputs.validate(inputs)
+        assert err is None, f"spec validation failed: {err}"
+
     def test_preset_calculation_is_honoured(self, aiida_profile, aiida_localhost):
         """An explicit ``calculation`` in the preset (e.g. nscf running on
         a stored density) must NOT be overwritten with scf."""
@@ -199,6 +248,86 @@ class TestAdapter:
         structure = orm.StructureData(ase=bulk("U", "bcc", a=3.45))
         with pytest.raises(ValueError):
             adapter._build_workchain_inputs(structure)
+
+
+class TestAdapterScfThrPerAtom:
+    """The protocol-level switch reaches the WorkChain input (and nothing else)."""
+
+    def test_switch_becomes_a_workchain_input(self, aiida_profile, aiida_localhost):
+        from aiida import orm
+        from ase.build import bulk
+
+        computer = aiida_localhost
+        orm.InstalledCode(
+            label="supercell_thr_abacus",
+            computer=computer,
+            filepath_executable="/bin/true",
+        ).store()
+
+        adapter = AbacusSupercellAdapter(
+            code_label=f"supercell_thr_abacus@{computer.label}",
+            software_params={
+                "parameters": {"input": {"nspin": 1, "scf_thr": 1e-4}},
+                "kpoints_mesh": [2, 2, 2],
+                "pseudo_family": "sg15_sz",
+            },
+            metadata={},
+            workflow_data={
+                "abacus": {
+                    "scf_thr_per_atom": 1e-6,
+                    "supercells": [
+                        {"matrix": [[2, 0, 0], [0, 2, 0], [0, 0, 2]],
+                         "label": "2x2x2"},
+                    ],
+                }
+            },
+            extra_codes={},
+        )
+        inputs = adapter._build_workchain_inputs(
+            orm.StructureData(ase=bulk("U", "bcc", a=3.45))
+        )
+        assert inputs["scf_thr_per_atom"].value == pytest.approx(1e-6)
+        # It is a workflow knob: the ABACUS INPUT preset must stay clean.
+        assert "scf_thr_per_atom" not in inputs["base"]["abacus"][
+            "parameters"
+        ].get_dict()["input"]
+        err = SupercellScfWorkChain.spec().inputs.validate(inputs)
+        assert err is None, f"spec validation failed: {err}"
+
+    def test_absent_by_default(self, aiida_profile, aiida_localhost):
+        from aiida import orm
+        from ase.build import bulk
+
+        computer = aiida_localhost
+        orm.InstalledCode(
+            label="supercell_nothr_abacus",
+            computer=computer,
+            filepath_executable="/bin/true",
+        ).store()
+
+        adapter = AbacusSupercellAdapter(
+            code_label=f"supercell_nothr_abacus@{computer.label}",
+            software_params={
+                "parameters": {"input": {"nspin": 1}},
+                "kpoints_mesh": [2, 2, 2],
+                "pseudo_family": "sg15_sz",
+            },
+            metadata={},
+            workflow_data={
+                "abacus": {
+                    "supercells": [
+                        {"matrix": [[2, 0, 0], [0, 2, 0], [0, 0, 2]],
+                         "label": "2x2x2"},
+                    ],
+                }
+            },
+            extra_codes={},
+        )
+        inputs = adapter._build_workchain_inputs(
+            orm.StructureData(ase=bulk("U", "bcc", a=3.45))
+        )
+        assert "scf_thr_per_atom" not in inputs
+        assert SupercellScfWorkChain.spec().inputs.validate(inputs) is None
 
 
 class TestScfInputsFor:
@@ -388,6 +517,94 @@ class TestScfInputsFor:
         assert checked > 40
 
 
+class TestScfThrPerAtom:
+    """scf_thr = k × N_atom (protocol-level opt-in switch)."""
+
+    @staticmethod
+    def _process(per_atom=None):
+        """Bare WorkChain instance; ``_scf_thr_per_atom`` is stubbed instead of
+        instantiating a process (``Process.inputs`` is a read-only property).
+        The real port name is covered by the adapter test below.
+        """
+        from aiida_uranium_workflow.workflows.supercell.abacus import (
+            SupercellScfWorkChain,
+        )
+
+        process = object.__new__(SupercellScfWorkChain)
+        if per_atom is not None:
+            process._scf_thr_per_atom = lambda: per_atom
+        return process
+
+    @staticmethod
+    def _base():
+        from aiida import orm
+
+        return {
+            "abacus": {
+                "code": "fake",
+                "parameters": orm.Dict(
+                    dict={"input": {"nspin": 1, "scf_thr": 1e-4}}
+                ),
+            },
+        }
+
+    @staticmethod
+    def _cell(natoms, entry=None):
+        from types import SimpleNamespace
+
+        return {
+            "entry": entry or {},
+            "label": f"n{natoms}",
+            "structure": SimpleNamespace(sites=[None] * natoms),
+        }
+
+    def test_off_by_default(self):
+        """Without the switch the preset scf_thr reaches the child verbatim."""
+        process = self._process()
+        pinput = process._scf_inputs_for(self._cell(8), self._base())["abacus"][
+            "parameters"
+        ].get_dict()["input"]
+        assert pinput["scf_thr"] == 1e-4
+        assert process._effective_scf_thr(8) is None
+
+    def test_scales_with_natoms(self):
+        """1e-6 × N_atom, no floor/cap."""
+        process = self._process(per_atom=1e-6)
+        pinput = process._scf_inputs_for(self._cell(432), self._base())["abacus"][
+            "parameters"
+        ].get_dict()["input"]
+        assert pinput["scf_thr"] == pytest.approx(4.32e-4)
+        # the untuned base value is not mutated
+        assert (
+            self._base()["abacus"]["parameters"].get_dict()["input"]["scf_thr"]
+            == 1e-4
+        )
+
+    def test_formula_across_sizes(self):
+        process = self._process(per_atom=1e-6)
+        assert process._effective_scf_thr(16) == pytest.approx(1.6e-5)
+        assert process._effective_scf_thr(54) == pytest.approx(5.4e-5)
+        assert process._effective_scf_thr(128) == pytest.approx(1.28e-4)
+        assert process._effective_scf_thr(250) == pytest.approx(2.5e-4)
+        assert process._effective_scf_thr(1024) == pytest.approx(1.024e-3)
+
+    def test_explicit_entry_scf_thr_wins(self):
+        process = self._process(per_atom=1e-6)
+        entry = {"scf_thr": 1e-7}
+        pinput = process._scf_inputs_for(
+            self._cell(432, entry), self._base()
+        )["abacus"]["parameters"].get_dict()["input"]
+        assert pinput["scf_thr"] == pytest.approx(1e-7)
+        assert process._effective_scf_thr(432, entry) == pytest.approx(1e-7)
+
+    def test_switch_is_not_an_abacus_keyword(self):
+        process = self._process(per_atom=1e-6)
+        pinput = process._scf_inputs_for(self._cell(16), self._base())["abacus"][
+            "parameters"
+        ].get_dict()["input"]
+        assert "scf_thr_per_atom" not in pinput
+
+
 class TestReport:
     def test_table_renders_rows(self):
         out = {
@@ -415,6 +632,27 @@ class TestReport:
         # stored energy_per_atom is missing)
         assert "| -13532.865000 |" in report
         assert "scf pk" not in report
+
+    def test_scf_thr_column(self):
+        """The summary table shows the effective scf_thr (or a dash)."""
+        out = {
+            "workflow": "supercell",
+            "cells": [
+                {"label": "8x8x8", "matrix": [[8, 0, 0], [0, 8, 0], [0, 0, 8]],
+                 "natoms": 1024, "volume": 41.086, "energy": -27065.73,
+                 "time_s": 120.5, "scf_steps": 21, "scf_pk": 1,
+                 "scf_thr": 1.024e-3},
+                {"label": "1x1x1", "matrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                 "natoms": 2, "volume": 41.086, "energy": -27065.73,
+                 "time_s": 10.0, "scf_steps": 11, "scf_pk": 2},
+            ],
+        }
+        report = generate_report(out, pk=7, workflow_type="abacus")
+        assert "| scf steps | scf_thr |" in report
+        assert "1.02e-03" in report
+        # legacy cell without the key → dash
+        row_1x1x1 = [ln for ln in report.splitlines() if "| 1x1x1 |" in ln][0]
+        assert row_1x1x1.rstrip().endswith("| — |")
 
     def test_time_and_steps_default_to_dash(self):
         """Rows without time / scf steps render dashes when no child is
@@ -524,3 +762,128 @@ class TestPartialFailureReporting:
         assert payload["cells"][1]["exit_status"] == 302
         assert payload["failed_cells"] == ["bad"]
         assert payload["n_cells"] == 2 and payload["n_failed"] == 1
+
+
+class TestMemoryPreflight:
+    """A supercell whose dense LCAO matrices cannot fit must be rejected up front.
+
+    The 43-orbital basis makes H, S and the density kernel each grow as
+    ``NLOCAL**2``, so the 13x13x13 cell needs ~3.65 TB on a node that has
+    1.5 TB. Submitting it only buys an hour in the queue followed by an
+    OOM kill, so ``memory_check`` estimates every cell before submission.
+    """
+
+    @staticmethod
+    def _process(monkeypatch, supercells, memory_check=None):
+        from types import SimpleNamespace
+
+        from aiida import orm
+        from ase.build import bulk
+
+        from aiida_uranium_workflow.workflows.supercell import abacus as wc_mod
+
+        chain = wc_mod.SupercellScfWorkChain
+        process = object.__new__(chain)
+        structure = orm.StructureData(ase=bulk("U", "bcc", a=3.45))
+        inputs = SimpleNamespace(
+            structure=structure,
+            supercell_parameters=orm.Dict({"supercells": supercells}),
+            get=lambda key, default=None: memory_check,
+        )
+        ctx = SimpleNamespace(cells=None)
+        monkeypatch.setattr(chain, "inputs", property(lambda self: inputs), raising=False)
+        monkeypatch.setattr(chain, "ctx", property(lambda self: ctx), raising=False)
+        reports = []
+        monkeypatch.setattr(process, "report", reports.append)
+        return process, reports
+
+    def test_refuses_cell_above_the_memory_budget(self, monkeypatch):
+        from aiida import orm
+
+        process, reports = self._process(
+            monkeypatch,
+            [{"matrix": [[18, 0, 0], [0, 18, 0], [0, 0, 18]], "label": "18x18x18"}],
+            orm.Dict(
+                dict={
+                    "electron_config": "4s2p2d2f1g",
+                    "memory_per_node_gb": 1500,
+                }
+            ),
+        )
+
+        exit_code = process.generate_supercells()
+
+        assert exit_code is not None
+        assert exit_code.status == 306
+        assert any("memory estimate" in message for message in reports)
+        assert any("refusing to submit" in message for message in reports)
+
+    def test_accepts_cell_below_the_budget(self, monkeypatch):
+        from aiida import orm
+
+        process, reports = self._process(
+            monkeypatch,
+            [{"matrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "label": "1x1x1"}],
+            orm.Dict(
+                dict={
+                    "electron_config": "4s2p2d2f1g",
+                    "memory_per_node_gb": 1500,
+                }
+            ),
+        )
+
+        assert process.generate_supercells() is None
+        assert any("memory estimate" in message for message in reports)
+        assert not any("refusing to submit" in message for message in reports)
+
+    def test_without_the_input_only_the_structure_is_built(self, monkeypatch):
+        process, reports = self._process(
+            monkeypatch,
+            [{"matrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "label": "1x1x1"}],
+        )
+
+        assert process.generate_supercells() is None
+        assert not any("memory estimate" in message for message in reports)
+
+
+class TestPresetKeyPlacement:
+    """Adapter switches must sit inside the ``abacus`` block of the preset.
+
+    ``test_nums_large`` once put ``scf_thr_per_atom`` one level up, next to
+    ``abacus`` instead of inside it. The adapter only reads the ``abacus``
+    block, so the switch was silently dropped: the 14x14x14 run (5 488
+    atoms) used the base ``scf_thr = 1e-6``, oscillated for 23 h and died
+    on the walltime. Reject the preset instead of guessing.
+    """
+
+    def test_stray_top_level_key_is_rejected(self, aiida_profile, aiida_localhost):
+        from aiida import orm
+        from ase.build import bulk
+
+        computer = aiida_localhost
+        orm.InstalledCode(
+            label="supercell_stray_abacus",
+            computer=computer,
+            filepath_executable="/bin/true",
+        ).store()
+
+        adapter = AbacusSupercellAdapter(
+            code_label=f"supercell_stray_abacus@{computer.label}",
+            software_params={"parameters": {"input": {"nspin": 1}}},
+            metadata={},
+            workflow_data={
+                # Wrong: one level up from ``abacus``.
+                "scf_thr_per_atom": 1e-7,
+                "abacus": {
+                    "supercells": [
+                        {"matrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "label": "1x1x1"}
+                    ]
+                },
+            },
+            extra_codes={},
+        )
+
+        with pytest.raises(ValueError, match="scf_thr_per_atom"):
+            adapter._build_workchain_inputs(
+                orm.StructureData(ase=bulk("U", "bcc", a=3.45))
+            )

@@ -137,6 +137,41 @@ def test_positions_volume_has_no_vasp_counterpart():
         relax_settings_from_protocol({"relax_type": "positions_volume"})
 
 
+def test_native_relax_options_at_block_level_are_accepted():
+    """``double_relax_mode`` / ``reuse`` at the vasp-block level → settings.
+
+    They are RelaxOptions fields, so writing them one level up (where users
+    naturally put everything) must work instead of raising
+    "unknown key(s) ['double_relax_mode', 'reuse']".
+    """
+    settings = relax_settings_from_protocol(
+        {
+            "relax_type": "volume",
+            "double_relax_mode": True,
+            "reuse": True,
+            "residual_forces_check": False,
+        },
+        structure_volume=V0,
+    )
+    assert settings["double_relax_mode"] is True
+    assert settings["reuse"] is True
+    assert settings["residual_forces_check"] is False
+    # the translated protocol keys still apply
+    assert settings["volume"] is True
+
+
+def test_block_level_native_key_loses_to_relax_settings():
+    settings = relax_settings_from_protocol(
+        {
+            "relax_type": "volume",
+            "double_relax_mode": True,
+            "relax_settings": {"double_relax_mode": False},
+        },
+        structure_volume=V0,
+    )
+    assert settings["double_relax_mode"] is False
+
+
 def test_unknown_protocol_key_is_rejected():
     with pytest.raises(ValueError, match="unknown key"):
         relax_settings_from_protocol({"relax_type": "volume", "force_cutof": 0.05})
@@ -311,6 +346,20 @@ def test_relax_controlled_incar_tags_are_stripped(code_label, bcc_uranium):
     assert final["ibrion"] == 2  # cg
     assert final["isif"] == 7  # volume-only
     assert final["ediffg"] == pytest.approx(-0.05)
+
+
+def test_adapter_ships_settings_for_the_restart_copy(code_label, bcc_uranium):
+    """With ``reuse: true`` the final single-point reuses ``restart_folder``.
+
+    aiida-vasp's ``remote_copy_restart_folder`` reads ``inputs.settings``
+    unconditionally there, so the CalcJob excepts at upload when the
+    protocol does not define a settings Dict:
+    ``AttributeError: 'AttributesFrozendict' object has no attribute
+    'settings'``.
+    """
+    inputs = _adapter(code_label=code_label).adapt(bcc_uranium).inputs
+    assert "settings" in inputs["vasp"]
+    assert inputs["vasp"]["settings"].get_dict() == {}
 
 
 def test_relax_settings_dict(code_label, bcc_uranium):

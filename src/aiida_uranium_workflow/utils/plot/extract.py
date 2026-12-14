@@ -73,6 +73,13 @@ class DosData:
         Fermi energy in eV.
     workchain_pk : Optional[int]
         The AiiDA pk of the source WorkChain (for plotting annotations).
+    natoms : Optional[int]
+        Number of atoms in the cell the DOS was computed in — the
+        denominator of a per-atom (``eV⁻¹ atom⁻¹``) DOS. It is the
+        seekpath *primitive* cell for the band WorkChains (α-U: the
+        4-atom conventional cell is a 2-atom primitive cell), see
+        :func:`_natoms_from_workchain`. ``None`` when it could not be
+        determined.
     """
 
     energy: np.ndarray
@@ -80,6 +87,7 @@ class DosData:
     spin: Dict[str, np.ndarray] = field(default_factory=dict)
     fermi_energy: float = 0.0
     workchain_pk: Optional[int] = None
+    natoms: Optional[int] = None
 
 
 @dataclass
@@ -101,6 +109,11 @@ class PdosData:
         Fermi energy in eV.
     workchain_pk : Optional[int]
         The AiiDA pk of the source WorkChain (for plotting annotations).
+    natoms : Optional[int]
+        Number of atoms in the cell the PDOS was computed in, i.e. the
+        denominator of a per-atom (``eV⁻¹ atom⁻¹``) PDOS. See
+        :func:`_natoms_from_workchain`; ``None`` when it could not be
+        determined.
     """
 
     energy: np.ndarray
@@ -108,6 +121,7 @@ class PdosData:
     total: np.ndarray
     fermi_energy: float = 0.0
     workchain_pk: Optional[int] = None
+    natoms: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------
@@ -762,6 +776,52 @@ PDOS_EXTRACTORS: Dict[str, Callable[..., PdosData]] = {
 }
 
 
+def _natoms_from_workchain(wc) -> Optional[int]:
+    """Number of atoms in the cell the band / DOS was computed in.
+
+    The band WorkChains run on the seekpath **primitive** cell (ABACUS
+    and VASP always primitivise; the FLEUR wrapper passes
+    ``use_primitive_cell=True``), so the input structure is *not* the
+    right denominator for a per-atom DOS: α-U's 4-atom conventional cell
+    maps to a 2-atom primitive cell, and dividing by 4 would report half
+    the true ``eV⁻¹ atom⁻¹`` value.
+
+    Resolution order:
+
+    1. ``outputs.primitive_structure`` — emitted by ``AbacusBandWorkChain``
+       / ``VaspBandsWorkChain``;
+    2. the VASP DOS ``pdos`` array, whose first axis *is* the atom axis;
+    3. the WorkChain's input structure (``structure``, or ``scf.structure``
+       for the FLEUR wrapper, whose children may all be primitive cells
+       already).
+
+    Returns ``None`` when none of these is available — the renderer then
+    asks for an explicit ``figure.natoms`` instead of guessing.
+    """
+    # 1. the primitive cell the band / DOS run used
+    try:
+        return len(wc.outputs.primitive_structure.sites)
+    except Exception:  # noqa: BLE001 — no such output (e.g. FLEUR)
+        pass
+    # 2. VASP DOS: per-atom PDOS, (natoms, nenergy, norbitals)
+    try:
+        pdos = np.asarray(wc.outputs.dos.get_array("pdos"))
+        if pdos.ndim == 3 and pdos.shape[0] > 0:
+            return int(pdos.shape[0])
+    except Exception:  # noqa: BLE001 — XyData DOS / ABACUS layout
+        pass
+    # 3. the input structure (primitive already for the FLEUR wrapper)
+    for path in ("structure", "scf.structure"):
+        target = wc.inputs
+        try:
+            for key in path.split("."):
+                target = getattr(target, key)
+            return len(target.sites)
+        except Exception:  # noqa: BLE001 — path absent
+            continue
+    return None
+
+
 def extract_pdos(pk_or_uuid) -> PdosData:
     """Top-level entry point for projected-DOS extraction.
 
@@ -780,9 +840,12 @@ def extract_pdos(pk_or_uuid) -> PdosData:
             f"(pk={wc.pk}). Supported: {sorted(PDOS_EXTRACTORS)}"
         )
     try:
-        return extractor(wc)
+        data = extractor(wc)
     except (AttributeError, KeyError) as exc:
         raise ValueError(_no_data_message(wc, class_name, exc)) from exc
+    if data.natoms is None:
+        data.natoms = _natoms_from_workchain(wc)
+    return data
 
 
 # Registry — dispatch by WorkChain process class name.
@@ -815,13 +878,17 @@ def extract_band_dos(pk_or_uuid) -> Dict[str, Any]:
             f"Supported: {sorted(EXTRACTORS)}"
         )
     try:
-        return extractor(wc)
+        bundle = extractor(wc)
     except (AttributeError, KeyError) as exc:
         # ``wc.outputs.<x>`` raises NotExistent (an AttributeError) when the
         # output link was never created — almost always because the
         # WorkChain itself excepted/failed. Say so instead of only naming the
         # missing link: the state and exit status are what the user needs.
         raise ValueError(_no_data_message(wc, class_name, exc)) from exc
+    dos = bundle.get("dos")
+    if dos is not None and getattr(dos, "natoms", None) is None:
+        dos.natoms = _natoms_from_workchain(wc)
+    return bundle
 
 
 def _no_data_message(wc, class_name: str, exc: Exception) -> str:
@@ -854,4 +921,5 @@ __all__ = [
     "extract_vasp",
     "extract_vasp_pdos",
     "_scf_fermi_offset_ev",
+    "_natoms_from_workchain",
 ]

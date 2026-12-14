@@ -98,7 +98,7 @@ class AbacusMagmomAdapter(SoftwareAdapter):
         from .checks import validate_structure_seeds
 
         validate_structure_seeds(
-            mag_list, structure, field="abacus.mag_list", backend="abacus"
+            mag_list, structure, field="mag_list", backend="abacus"
         )
 
         inputs = self._build_workchain_inputs(structure)

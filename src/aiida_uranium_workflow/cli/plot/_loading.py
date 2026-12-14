@@ -88,6 +88,15 @@ class FigureSpec:
     # band_compare mode: restrict max η to states occupied in both
     # structures (Fermi–Dirac weight > 0.5), SSSP max_diff semantics.
     occupied_only: bool = False
+    # dos / pdos modes: divide the curves by the number of atoms so the
+    # y-axis reads ``eV⁻¹ atom⁻¹`` instead of the cell-total ``eV⁻¹``.
+    # ON by default — that is the convention used in papers and the one
+    # ``eV⁻¹ atom⁻¹`` labels assume; set ``"per_atom": false`` (or pass
+    # ``--no-per-atom``) for a cell-total DOS. The atom count defaults to
+    # the primitive cell the WorkChain ran on; ``natoms`` pins it
+    # explicitly when it cannot be auto-detected.
+    per_atom: bool = True
+    natoms: Optional[int] = None
 
 
 @dataclass
@@ -170,6 +179,11 @@ def load_spec(path: Path) -> PlotSpec:
         ),
         align=str(fig_raw.get("align", "auto")).strip().lower(),
         occupied_only=bool(fig_raw.get("occupied_only", False)),
+        per_atom=bool(fig_raw.get("per_atom", True)),
+        natoms=(
+            int(fig_raw["natoms"])
+            if fig_raw.get("natoms") is not None else None
+        ),
     )
 
     return PlotSpec(

@@ -92,7 +92,20 @@ def _ecut_label(workflow_type: str) -> str:
 
 
 def _ecut_unit(workflow_type: str) -> str:
+    """Unit of the *cutoff axis* (abscissa): Ry for ABACUS, eV for VASP."""
     return "eV" if workflow_type == "vasp" else "Ry"
+
+
+def _energy_unit(workflow_type: str) -> str:
+    """Unit of the *energy* the sweep reports: always eV.
+
+    Do not reuse :func:`_ecut_unit` for this — ABACUS sweeps have a Ry
+    abscissa but store eV energies (its parser normalises ``E_KohnSham``),
+    so labelling the energy tables with the cutoff unit printed e.g.
+    ``total_energy [Ry]`` above eV numbers.
+    """
+    _ = workflow_type  # both backends' parsers normalise to eV
+    return "eV"
 
 
 # ---------------------------------------------------------------------------
@@ -389,7 +402,10 @@ def find_converged_parameters(
 
     Args:
         total_energy_per_atom: Dict of label -> total energy per atom values
-        energy_threshold: Maximum allowed energy difference (default: 1e-5 Ry/atom)
+        energy_threshold: Maximum allowed energy difference, eV/atom
+                (default 1e-5 eV/atom = 0.01 meV/atom, i.e. far tighter
+                than the usual 1 meV/atom criterion — most sweeps will
+                report "No convergence achieved" at the default)
 
     Returns:
         Dict with ``"ecutwfc"`` and ``"kpoints"`` keys mapping to the
@@ -451,6 +467,7 @@ def generate_converged_section(
 
     ecut_label = "encut" if workflow_type == "vasp" else "ecutwfc"
     ecut_unit = _ecut_unit(workflow_type)
+    energy_unit = _energy_unit(workflow_type)
 
     converged = find_converged_parameters(total_energy_per_atom)
     kpoints_val = converged.get("kpoints")
@@ -468,7 +485,7 @@ def generate_converged_section(
 
     lines.append(
         f"This section recommends the smallest {ecut_label} and {kpoints_label} "
-        f"where the total energy difference between consecutive values is < 1e-5 {ecut_unit}/atom."
+        f"where the total energy difference between consecutive values is < 1e-5 {energy_unit}/atom."
     )
     lines.append("")
 
@@ -491,7 +508,7 @@ def generate_converged_section(
 
 def generate_report(output_params: Dict[str, Any], pk: int, workflow_type: str) -> str:
     """Generate a complete Markdown report."""
-    energy_unit = _ecut_unit(workflow_type)
+    energy_unit = _energy_unit(workflow_type)
 
     report_lines = [
         render_report_header(

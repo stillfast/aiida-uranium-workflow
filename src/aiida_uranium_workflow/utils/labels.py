@@ -147,6 +147,28 @@ def format_abacus_convergence_label(
     return f"ecutwfc_{ecutwfc_str}_kpoints_distance_{_decimal_token_short(kpoints)}"
 
 
+def format_vasp_convergence_sweep_label(
+    encut: float | int,
+    kpoints: Any,
+) -> str:
+    """``encut_<v>_kpoints_spacing_<v>`` *or* ``encut_<v>_kpoints_<NxNxN>``.
+
+    This is the **gather key** used by
+    :func:`~aiida_uranium_workflow.workflows.convergence.vasp.parse_and_gather_convergence_results`
+    and therefore the key every VASP convergence report row is indexed by.
+    It deliberately puts ``encut`` first, unlike
+    :func:`format_vasp_convergence_label` (which puts the k-point axis
+    first and is used for directory / metadata labels) — the two formats
+    are not interchangeable, so the label derivation lives here instead of
+    being spelled out inline in the gather and again in the report layer.
+    """
+    encut_str = _decimal_token_short(encut)
+    if _looks_like_mesh(kpoints):
+        mesh = "x".join(str(int(k)) for k in kpoints)
+        return f"encut_{encut_str}_kpoints_{mesh}"
+    return f"encut_{encut_str}_kpoints_spacing_{_decimal_token_short(kpoints)}"
+
+
 def format_vasp_convergence_label(
     kpoints: Any,
     encut: float | int,

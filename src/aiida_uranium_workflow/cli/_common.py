@@ -133,6 +133,13 @@ EOS_CLASS_TO_BACKEND: dict[str, str] = {
 }
 DEFECTS_CLASS_TO_BACKEND: dict[str, str] = {
     "AbacusDefectsWorkChain": "abacus",
+    # VASP defect WorkChain (workflows/defects/vasp.py). Both subclasses
+    # share DefectsWorkChainBase, so ``output_parameters`` carries the same
+    # keys (cells / failures / E_f / force metrics) and the same report
+    # generator renders them; the output.json layout is
+    # ``vasp: {defects: {<preset>: <uuid>}}`` (the workflow name is the
+    # default key, see ``utils/cal_json.DEFAULT_BACKEND_TO_KEY``).
+    "VaspDefectsWorkChain": "vasp",
     "FleurDefectsWorkChain": "fleur",
 }
 SUPERCELL_CLASS_TO_BACKEND: dict[str, str] = {
@@ -225,6 +232,11 @@ METHOD_SPECS: dict[str, MethodSpec] = {
         name="defects",
         class_to_backend=DEFECTS_CLASS_TO_BACKEND,
         generate_report=generate_defects_report,
+        # ABACUS / FLEUR keep the historical "scf" key; VASP has no explicit
+        # entry, so ``build_cal_json`` falls back to the workflow name
+        # ("defects") — the layout of the existing VASP output.json files.
+        # Both layouts are read back identically by ``report`` (it walks
+        # every nested dict for node identifiers).
         backend_to_key={"abacus": "scf", "fleur": "scf"},
     ),
     "supercell": MethodSpec(
@@ -386,6 +398,146 @@ def add_data_dir_argument(parser) -> None:
 # ---------------------------------------------------------------------------
 # Report-script helpers (smear_report / convergence_report / magmom_report)
 # ---------------------------------------------------------------------------
+
+
+def _find_gather_calcfunction(workchain) -> object | None:
+    """Return the sweep's ``parse_and_gather_*`` calcfunction child, if any.
+
+    Every sweep WorkChain ends with a gather calcfunction that takes a
+    ``child_pks`` input listing the children it consumed.
+    """
+    try:
+        children = list(workchain.called)
+    except Exception:  # noqa: BLE001 — un-stored / dry-run node
+        return None
+    for node in children:
+        if "child_pks" in getattr(node, "inputs", {}):
+            return node
+    return None
+
+
+def _process_class_name(workchain) -> str:
+    """Class name of the WorkChain (``process_class`` for loaded nodes).
+
+    ``type(node).__name__`` is the *storage* class (``WorkChainNode``) for a
+    node read back from the profile, so it cannot be used to tell one
+    workflow from another.
+    """
+    process_class = getattr(workchain, "process_class", None)
+    name = getattr(process_class, "__name__", None)
+    return name or type(workchain).__name__
+
+
+def _sweep_method_of(workchain) -> str | None:
+    """``"convergence"`` / ``"smear"`` from the WorkChain class name."""
+    name = _process_class_name(workchain).lower()
+    for method in ("convergence", "smear"):
+        if method in name:
+            return method
+    return None
+
+
+def _sweep_label(backend: str, method: str, child) -> str | None:
+    """Report key the gather produced for ``child``, or ``None``.
+
+    Mirrors exactly what
+    :func:`~aiida_uranium_workflow.workflows.convergence.abacus.parse_and_gather_convergence_results`
+    (and its VASP / smear counterparts) key their maps by, using the same
+    formatter functions — the label cannot be recovered from the stored
+    maps because ``orm.Dict`` does not preserve insertion order.
+    """
+    from aiida_uranium_workflow.utils.labels import (
+        format_abacus_convergence_label,
+        format_smear_label,
+        format_vasp_convergence_sweep_label,
+    )
+
+    inputs = child.inputs
+    if method == "smear":
+        if backend == "abacus":
+            block = (
+                inputs.abacus.parameters.get_dict().get("input", {})
+                if "abacus" in inputs
+                else {}
+            )
+            smear, sigma = block.get("smearing_method"), block.get("smearing_sigma")
+        else:
+            incar = inputs.parameters.get_dict().get("incar", {})
+            smear, sigma = incar.get("ismear"), incar.get("sigma")
+        if smear is None or sigma is None:
+            return None
+        return format_smear_label(smear, sigma)
+
+    # convergence
+    if backend == "abacus":
+        ecut = inputs.abacus.parameters.get_dict().get("input", {}).get("ecutwfc")
+    else:
+        ecut = inputs.parameters.get_dict().get("incar", {}).get("encut")
+    if ecut is None:
+        return None
+    kpoints = None
+    if "kpoints_distance" in inputs:
+        kpoints = inputs.kpoints_distance.value
+    elif "kpoints_spacing" in inputs:
+        kpoints = inputs.kpoints_spacing.value
+    elif "kpoints" in inputs:
+        kpoints = inputs.kpoints.get_kpoints_mesh()[0]
+    if kpoints is None:
+        return None
+    if backend == "abacus":
+        return format_abacus_convergence_label(ecut, kpoints)
+    return format_vasp_convergence_sweep_label(ecut, kpoints)
+
+
+def child_pk_map(workchain, output_parameters: dict) -> dict[str, int]:
+    """``{report label: child pk}`` for a sweep WorkChain.
+
+    Used to add the ``pk`` column to the report's ``## Overview`` table so
+    every row can be traced back to its node. Each pk comes from the
+    gather calcfunction's ``child_pks`` input and each label is derived
+    from that child's own inputs with the gather's own formatter, so the
+    pairing never depends on dict ordering.
+
+    Returns ``{}`` — meaning "render no pk column" — when the WorkChain is
+    not a convergence/smear sweep (magmom already shows pks per child),
+    when no gather is found, or when the derived labels cover fewer than
+    half of the report rows (a format drift upstream, where a wrong
+    column would be worse than none).
+    """
+    method = _sweep_method_of(workchain)
+    if method is None:
+        return {}
+    gather = _find_gather_calcfunction(workchain)
+    if gather is None:
+        return {}
+    try:
+        pks = list(gather.inputs.child_pks.get_list())
+    except Exception:  # noqa: BLE001 — not an orm.List / missing input
+        return {}
+    backend = (
+        "abacus" if "abacus" in _process_class_name(workchain).lower() else "vasp"
+    )
+
+    labels = output_parameters.get("total_energy") or output_parameters.get(
+        "final_energy"
+    )
+    if not isinstance(labels, dict) or not labels:
+        return {}
+
+    mapping: dict[str, int] = {}
+    for pk in pks:
+        try:
+            child = load_node(pk)
+            label = _sweep_label(backend, method, child)
+        except Exception:  # noqa: BLE001 — deleted / unreadable child
+            continue
+        if label is not None:
+            mapping[label] = int(pk)
+
+    covered = len(set(mapping) & set(labels))
+    if covered * 2 < len(labels):
+        return {}
+    return mapping
 
 
 def load_finished_workchain(node_identifier: int | str, profile: str | None):
@@ -583,6 +735,16 @@ def generate_one_report(
                 output_parameters["magmom_list"] = list(magmom_per_atom_node.get_list())
         except (AttributeError, KeyError):
             pass
+
+    # Trace report rows back to their nodes: inject ``{label: pk}`` so a
+    # sweep report's Overview table can show a ``pk`` column. Like the
+    # magmom injection above this is done on a local copy — the stored
+    # ``output_parameters`` Dict is untouched. Empty for WorkChains
+    # without a gather calcfunction, which simply keep the old table.
+    pk_map = child_pk_map(workchain, output_parameters)
+    if pk_map and "child_pk" not in output_parameters:
+        output_parameters = dict(output_parameters)
+        output_parameters["child_pk"] = pk_map
 
     report_text = generate_report(
         output_parameters, node_identifier, backend, **report_kwargs
@@ -939,6 +1101,38 @@ def build_unified_parser(
         dest="output_dir",
         default=".",
         help="Directory to write figures into (default: current directory).",
+    )
+    plot_p.add_argument(
+        "--per-atom",
+        dest="per_atom",
+        action="store_true",
+        default=None,
+        help=(
+            "dos / pdos: divide the curves by the atom count so the y-axis "
+            "is eV^-1 atom^-1 instead of eV^-1. This is the DEFAULT; the "
+            "flag only re-enables it when the spec says "
+            "\"per_atom\": false."
+        ),
+    )
+    plot_p.add_argument(
+        "--no-per-atom",
+        dest="per_atom",
+        action="store_false",
+        default=None,
+        help=(
+            "dos / pdos: plot the cell-total DOS (eV^-1) instead of the "
+            "per-atom one (eV^-1 atom^-1)."
+        ),
+    )
+    plot_p.add_argument(
+        "--natoms",
+        dest="natoms",
+        type=int,
+        default=None,
+        help=(
+            "dos / pdos: pin the atom count the curves are divided by "
+            "instead of auto-detecting it (same as figure.natoms)."
+        ),
     )
 
     return p

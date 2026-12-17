@@ -284,18 +284,31 @@ def create_vacancy(supercell, site_index: int):
     """Return ``supercell`` with the atom at ``site_index`` removed.
 
     ``site_index`` indexes the sites of the supercell (0-based). The
-    cell is unchanged — only the atom is removed.
+    cell is unchanged — only the atom is removed. Kinds are preserved
+    explicitly (rather than round-tripped through pymatgen) so that
+    same-element kinds such as ``U_dzp`` / ``U_sz`` survive.
     """
-    pmg = _to_pymatgen(supercell)
-    n_sites = len(pmg)
+    from aiida import orm
+
+    sites = list(supercell.sites)
+    n_sites = len(sites)
     if not 0 <= site_index < n_sites:
         raise ValueError(
             f"vacancy site_index {site_index} out of range "
             f"(supercell has {n_sites} sites)"
         )
-    removed = pmg.sites[site_index]
-    pmg.remove_sites([site_index])
-    return _to_aiida(pmg), removed.species_string
+    removed = sites[site_index]
+    vacancy = orm.StructureData(cell=supercell.cell)
+    for index, site in enumerate(sites):
+        if index == site_index:
+            continue
+        kind = supercell.get_kind(site.kind_name)
+        vacancy.append_atom(
+            symbols=kind.symbol,
+            name=site.kind_name,
+            position=site.position,
+        )
+    return vacancy, removed.kind_name
 
 
 def create_interstitial(supercell, element: str, position_frac: List[float]):

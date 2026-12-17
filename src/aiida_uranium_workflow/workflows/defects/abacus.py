@@ -357,6 +357,10 @@ class AbacusDefectsWorkChain(DefectsWorkChainBase):
                         "parameters": orm.Dict(dict=params_dict),
                     },
                 }
+                # Explicit per-kind pseudopotential/orbital nodes (used by the
+                # mixed-basis defect run: U_dzp movable / U_sz frozen).
+                if "pseudos" in base["abacus"]:
+                    ns["abacus"]["pseudos"] = base["abacus"]["pseudos"]
                 child_metadata = dict(base["abacus"].get("metadata") or {})
                 child_options = self._child_options(base)
                 require_partition(child_options, base["abacus"]["code"], label)
@@ -423,6 +427,8 @@ class AbacusDefectsWorkChain(DefectsWorkChainBase):
                     "structure": structure,
                 },
             }
+            if "pseudos" in base["abacus"]:
+                inputs["abacus"]["pseudos"] = base["abacus"]["pseudos"]
             child_metadata = dict(base["abacus"].get("metadata") or {})
             child_options = self._child_options(base)
             require_partition(child_options, base["abacus"]["code"], label)

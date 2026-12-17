@@ -43,13 +43,11 @@ def _instantiate(aiida_profile_clean, cls, mode="scf", defect=None, base=None,
     return instantiate_process(runner, cls, **kwargs)
 
 
-def _stub_abacus_child(energy):
-    return SimpleNamespace(
-        is_finished_ok=True,
-        outputs=SimpleNamespace(
-            misc=SimpleNamespace(get_dict=lambda: {"total_energy": energy})
-        ),
-    )
+def _stub_abacus_child(energy, structure=None):
+    outputs = {"misc": SimpleNamespace(get_dict=lambda: {"total_energy": energy})}
+    if structure is not None:
+        outputs["structure"] = structure
+    return SimpleNamespace(is_finished_ok=True, outputs=SimpleNamespace(**outputs))
 
 
 def _stub_fleur_child(energy_htr):
@@ -732,7 +730,9 @@ def test_gather_results_records_per_leg_mode(aiida_profile_clean):
     )
     process.generate_structures()
     process.ctx.host_0_wc = _stub_abacus_child(-100.0)
-    process.ctx.defect_0_wc = _stub_abacus_child(-90.0)
+    process.ctx.defect_0_wc = _stub_abacus_child(
+        -90.0, structure=process.ctx.defect
+    )
     assert process.gather_results() is None
     out = process._outputs["output_parameters"].get_dict()
     assert out["mode"] == "relax"
@@ -740,6 +740,61 @@ def test_gather_results_records_per_leg_mode(aiida_profile_clean):
     assert out["defect_mode"] == "relax"
     assert out["cells"][0]["host_mode"] == "scf"
     assert out["cells"][0]["defect_mode"] == "relax"
+
+
+def test_gather_results_relax_outputs_relaxed_structure(aiida_profile_clean):
+    """Relax mode exposes the defect child's relaxed structure, not the seed."""
+    process = _instantiate(
+        aiida_profile_clean, AbacusDefectsWorkChain, mode="relax",
+        base=_relax_base(),
+    )
+    process.generate_structures()
+    initial = process.ctx.defect
+    relaxed = orm.StructureData(cell=initial.cell)
+    for i, site in enumerate(initial.sites):
+        position = list(site.position)
+        if i == 0:
+            position[0] += 0.05
+        relaxed.append_atom(
+            symbols=initial.get_kind(site.kind_name).symbol,
+            name=site.kind_name,
+            position=position,
+        )
+    relaxed.store()
+    process.ctx.host_0_wc = _stub_abacus_child(-100.0)
+    process.ctx.defect_0_wc = _stub_abacus_child(-90.0, structure=relaxed)
+    assert process.gather_results() is None
+    assert process._outputs["defect_structure"].uuid == relaxed.uuid
+    assert process._outputs["defect_structure"].uuid != initial.uuid
+
+
+def test_gather_results_relax_requires_child_structure(aiida_profile_clean):
+    """A relax child without a structure output fails the cell loudly."""
+    process = _instantiate(
+        aiida_profile_clean, AbacusDefectsWorkChain, mode="relax",
+        base=_relax_base(),
+    )
+    process.generate_structures()
+    process.ctx.host_0_wc = _stub_abacus_child(-100.0)
+    process.ctx.defect_0_wc = _stub_abacus_child(-90.0)
+    exit_code = process.gather_results()
+    assert exit_code is not None and exit_code.status == 300
+
+
+def test_relaxed_structure_hook_supports_fleur(aiida_profile_clean):
+    """FLEUR's relax WorkChain names the relaxed output optimized_structure."""
+    process = _instantiate(
+        aiida_profile_clean, FleurDefectsWorkChain, mode="relax",
+        defect={
+            "type": "interstitial", "element": "U",
+            "position": [0.25, 0.25, 0.25], "label": "int_U",
+        },
+    )
+    structure = _structure().store()
+    child = SimpleNamespace(
+        outputs=SimpleNamespace(optimized_structure=structure)
+    )
+    assert process._relaxed_structure(child) is structure
 
 
 def test_fleur_modes_host_is_scf_in_relax_mode(aiida_profile_clean):
@@ -973,16 +1028,16 @@ def test_verify_stress_sets_cal_stress(aiida_profile_clean):
     assert final["cal_stress"] == 1
 
 
-def _stub_child_with_forces(energy, forces=None, stress=None):
+def _stub_child_with_forces(energy, forces=None, stress=None, structure=None):
     data = {"total_energy": energy}
     if forces is not None:
         data["final_forces"] = forces
     if stress is not None:
         data["final_stress"] = stress
-    return SimpleNamespace(
-        is_finished_ok=True,
-        outputs=SimpleNamespace(misc=SimpleNamespace(get_dict=lambda: data)),
-    )
+    outputs = {"misc": SimpleNamespace(get_dict=lambda: data)}
+    if structure is not None:
+        outputs["structure"] = structure
+    return SimpleNamespace(is_finished_ok=True, outputs=SimpleNamespace(**outputs))
 
 
 def test_read_force_metrics(aiida_profile_clean):
@@ -1010,7 +1065,7 @@ def test_gather_results_records_force_check(aiida_profile_clean):
     process.generate_structures()
     process.ctx.host_0_wc = _stub_abacus_child(-100.0)
     process.ctx.defect_0_wc = _stub_child_with_forces(
-        -90.0, forces=[[0.0, 0.0, 0.2]]
+        -90.0, forces=[[0.0, 0.0, 0.2]], structure=process.ctx.defect
     )
     assert process.gather_results() is None
     out = process._outputs["output_parameters"].get_dict()
@@ -1029,7 +1084,7 @@ def test_gather_results_force_check_passes(aiida_profile_clean):
     process.generate_structures()
     process.ctx.host_0_wc = _stub_abacus_child(-100.0)
     process.ctx.defect_0_wc = _stub_child_with_forces(
-        -90.0, forces=[[0.0, 0.02, 0.03]]
+        -90.0, forces=[[0.0, 0.02, 0.03]], structure=process.ctx.defect
     )
     assert process.gather_results() is None
     cell = process._outputs["output_parameters"].get_dict()["cells"][0]

@@ -114,6 +114,18 @@ class TestStructureGeneration:
         # Cell unchanged.
         assert vac.get_cell_volume() == pytest.approx(sup.get_cell_volume())
 
+    def test_vacancy_preserves_custom_kinds(self):
+        from aiida import orm
+
+        s = orm.StructureData(cell=[[3, 0, 0], [0, 3, 0], [0, 0, 3]])
+        s.append_atom(symbols="U", name="U_dzp", position=[0, 0, 0])
+        s.append_atom(symbols="U", name="U_sz", position=[1.5, 1.5, 1.5])
+        vac, removed = create_vacancy(s, 0)
+        assert removed == "U_dzp"
+        assert len(vac.sites) == 1
+        assert vac.sites[0].kind_name == "U_sz"
+        assert vac.get_kind("U_sz").symbol == "U"
+
     def test_vacancy_out_of_range(self):
         sup = make_supercell(_bcc_uranium(), [2, 2, 2])
         with pytest.raises(ValueError):

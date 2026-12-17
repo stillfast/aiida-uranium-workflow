@@ -497,6 +497,26 @@ class DefectsWorkChainBase(WorkChain):
                 )
                 continue
 
+            relaxed_defect = None
+            if defect_mode == "relax":
+                relaxed_defect = self._relaxed_structure(defect_wc)
+                if relaxed_defect is None:
+                    failures.append(
+                        {
+                            "label": cell["label"],
+                            "matrix": cell["matrix"],
+                            "reason": "missing_relaxed_structure",
+                            "host_pk": getattr(host_wc, "pk", None),
+                            "defect_pk": getattr(defect_wc, "pk", None),
+                        }
+                    )
+                    self.report(
+                        f"cell {cell['label']}: SKIPPED — relax child "
+                        f"(pk={getattr(defect_wc, 'pk', None)}) returned no "
+                        f"relaxed structure"
+                    )
+                    continue
+
             try:
                 e_host = self._read_energy(host_wc, host_mode)
                 e_defect = self._read_energy(defect_wc, defect_mode)
@@ -517,7 +537,16 @@ class DefectsWorkChainBase(WorkChain):
                 )
                 continue
 
-            ok_cells.append(cell)
+            ok_cells.append(
+                {
+                    "host": cell["host"],
+                    "defect": (
+                        relaxed_defect
+                        if relaxed_defect is not None
+                        else cell["defect"]
+                    ),
+                }
+            )
             # per-child runtime (wall time + electronic steps) for the report
             host_sum = self._read_summary(host_wc) or {}
             defect_sum = self._read_summary(defect_wc) or {}
@@ -770,6 +799,22 @@ class DefectsWorkChainBase(WorkChain):
         ``mode`` is the per-leg mode (``None`` = workflow-wide mode).
         """
         raise NotImplementedError
+
+    def _relaxed_structure(self, workchain):
+        """Relaxed StructureData returned by a relax-mode defect child.
+
+        ABACUS/VASP expose ``structure``; FLEUR exposes
+        ``optimized_structure``. In relax mode this is the geometry the
+        final SCF must start from (the input defect structure is still the
+        unrelaxed vacancy). Returns ``None`` when no such output exists.
+        """
+        outputs = getattr(workchain, "outputs", None)
+        for port in ("structure", "optimized_structure"):
+            try:
+                return getattr(outputs, port)
+            except (AttributeError, KeyError):
+                continue
+        return None
 
     def _read_energy(self, workchain, mode: str | None = None) -> float:
         """Return the total energy (eV) of a finished child workchain.

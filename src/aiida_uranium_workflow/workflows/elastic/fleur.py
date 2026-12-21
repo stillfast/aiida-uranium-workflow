@@ -27,8 +27,8 @@ come from the workflow protocol (``parameters/elastic.yml``).
 
 from __future__ import annotations
 
+from .common import EnergyElasticWorkChain
 from aiida import orm
-from aiida.engine import WorkChain, calcfunction
 from aiida.plugins import WorkflowFactory
 
 #: eV per Hartree — used to convert ``output_scf_wc_para.total_energy``
@@ -50,7 +50,7 @@ DEFAULT_RELAX_WF_PARAMETERS = {
 }
 
 
-class FleurElasticWorkChain(WorkChain):
+class FleurElasticWorkChain(EnergyElasticWorkChain):
     """Compute elastic constants of a structure with FLEUR (energy method)."""
 
     @classmethod
@@ -115,7 +115,7 @@ class FleurElasticWorkChain(WorkChain):
                 "energy-method elastic constants on cells with free "
                 "internal coordinates, run a final density-converged SCF "
                 "after the relaxation — e.g. "
-                "{\"run_final_scf\": true, \"force_criterion\": 0.0005} — "
+                '{"run_final_scf": true, "force_criterion": 0.0005} — '
                 "since the force-mode relaxation SCF alone does not reach "
                 "meV energy accuracy."
             ),
@@ -132,32 +132,6 @@ class FleurElasticWorkChain(WorkChain):
         spec.exit_code(0, "SUCCESS", "Elastic constants computed.")
         spec.exit_code(300, "ERROR_CHILD", "An SCF child failed.")
         spec.exit_code(305, "ERROR_PARSER", "Failed to fit elastic tensor.")
-
-    def generate_deformations(self):
-        """Create the deformed structures and record their strains."""
-        from aiida_uranium_workflow.utils.elastic import (
-            apply_deformation_matrix,
-            generate_deformations,
-        )
-
-        norm = list(self.inputs.norm_strains.get_list())
-        shear = list(self.inputs.shear_strains.get_list())
-        combined = (
-            list(self.inputs.combined_strains.get_list())
-            if "combined_strains" in self.inputs
-            else []
-        )
-        deformations = generate_deformations(norm, shear, combined)
-
-        self.ctx.strain_voigts = [d[0] for d in deformations]
-        self.ctx.deformation_labels = [d[2] for d in deformations]
-        self.ctx.deformed_structures = [
-            apply_deformation_matrix(self.inputs.structure, d[1]) for d in deformations
-        ]
-        self.report(
-            f"generated {len(deformations)} deformed structures "
-            f"(norm={norm}, shear={shear}, combined={len(combined)} modes)"
-        )
 
     def _child_inputs(self, structure, relax_internal: bool) -> dict:
         """Compose the child inputs for one deformed structure.
@@ -218,91 +192,13 @@ class FleurElasticWorkChain(WorkChain):
             self.report(f"submitted {running.process_label} pk={running.pk} for {idx}")
             self.to_context(**{f"scf_{idx}": running})
 
-    def gather_results(self):
-        """Collect total energies and fit the diagonal elastic constants."""
-        from aiida_uranium_workflow.utils.elastic import crystal_system_of
+    min_points = 12
 
-        relax_internal = (
-            self.inputs.relax_internal.value
-            if "relax_internal" in self.inputs
-            else True
+    def energy_ev(self, child):
+        # FLEUR relaxation already reports eV, raw SCF reports Hartree.
+        if "relax_internal" not in self.inputs or self.inputs.relax_internal.value:
+            return float(child.outputs.output_relax_wc_para.get_dict()["last_energy"])
+        return (
+            float(child.outputs.output_scf_wc_para.get_dict()["total_energy"])
+            * HA_TO_EV
         )
-        strain_voigts = list(self.ctx.strain_voigts)
-        energies_ev = []
-        all_ok = True
-
-        for idx in range(len(self.ctx.deformed_structures)):
-            child = getattr(self.ctx, f"scf_{idx}", None)
-            if child is None or not child.is_finished_ok:
-                all_ok = False
-                continue
-            try:
-                if relax_internal:
-                    # Relaxed structure's total energy. aiida-fleur 2.0.0's
-                    # ``output_relax_wc_para['last_energy']`` is the final
-                    # total energy in **eV** (the plugin's Htr→eV conversion
-                    # already happened; e.g. bcc-U 2 atoms ≈ -1 528 354 eV,
-                    # matching the EOS report). The parallel ``energy`` field
-                    # is the raw value / 27.2114 and must NOT be used.
-                    para = child.outputs.output_relax_wc_para.get_dict()
-                    raw = para.get("last_energy")
-                    energies_ev.append(float(raw) * 1.0)  # already eV
-                else:
-                    # Fixed-lattice SCF energy: output_scf_wc_para's
-                    # ``total_energy`` is in **Hartree** (the plugin stores
-                    # energy_hartree there) — convert to eV.
-                    para = child.outputs.output_scf_wc_para.get_dict()
-                    raw = para.get("total_energy")
-                    energies_ev.append(float(raw) * HA_TO_EV)
-                if raw is None:
-                    all_ok = False
-                    continue
-            except (AttributeError, KeyError, TypeError):
-                all_ok = False
-
-        if not all_ok:
-            return self.exit_codes.ERROR_CHILD
-        if len(energies_ev) < 12:
-            self.report(
-                f"only {len(energies_ev)}/{len(self.ctx.deformed_structures)} "
-                "energies available — need at least 12 for a fit"
-            )
-            return self.exit_codes.ERROR_PARSER
-
-        volume = self.inputs.structure.get_cell_volume()
-        self.out(
-            "output_parameters",
-            _combine_elastic_result(
-                fit_data=orm.Dict(
-                    dict={
-                        "strain_voigts": [
-                            sv.tolist() for sv in strain_voigts[: len(energies_ev)]
-                        ],
-                        "energies_ev": energies_ev,
-                        "volume_ang3": volume,
-                        "crystal_system": crystal_system_of(self.inputs.structure),
-                    }
-                ),
-            ),
-        )
-        return None  # SUCCESS
-
-
-@calcfunction
-def _combine_elastic_result(fit_data):
-    """Fit the elastic tensor inside a calcfunction (provenance-safe).
-
-    All fit inputs travel in a single ``Dict`` (JSON-serialisable, no
-    numpy arrays) to avoid ``orm.List`` equality pitfalls in AiiDA's
-    link validation.
-    """
-    from aiida_uranium_workflow.utils.elastic import fit_elastic_from_energy
-
-    data = fit_data.get_dict()
-    result = fit_elastic_from_energy(
-        data["strain_voigts"],
-        data["energies_ev"],
-        volume_ang3=float(data["volume_ang3"]),
-        crystal_system=data.get("crystal_system"),
-    )
-    return orm.Dict(dict=result)

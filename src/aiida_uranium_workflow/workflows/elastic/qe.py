@@ -49,11 +49,11 @@ Layout::
 
 from __future__ import annotations
 
-from typing import Any, Dict
-
+from .common import fit_result as _combine_elastic_result
 from aiida import orm
-from aiida.engine import WorkChain, calcfunction
+from aiida.engine import WorkChain
 from aiida.plugins import WorkflowFactory
+from typing import Any, Dict
 
 # The aiida-qe ``PwBaseWorkChain`` (``quantumespresso.pw.base``).
 ChildWorkChain = WorkflowFactory("quantumespresso.pw.base")
@@ -137,8 +137,7 @@ class QeElasticWorkChain(WorkChain):
         self.ctx.deformation_labels = [d[2] for d in deformations]
 
         deformed = [
-            apply_deformation_matrix(self.inputs.structure, d[1])
-            for d in deformations
+            apply_deformation_matrix(self.inputs.structure, d[1]) for d in deformations
         ]
         self.ctx.deformed_structures = deformed
         self.report(
@@ -209,9 +208,7 @@ class QeElasticWorkChain(WorkChain):
                     all_ok = False
                     continue
                 # Last ionic step's 3×3 stress, GPa → kbar (1 kbar = 0.1 GPa).
-                stress_tensors_kbar.append(
-                    (stress_gpa[-1] * 10.0).tolist()
-                )
+                stress_tensors_kbar.append((stress_gpa[-1] * 10.0).tolist())
             except (AttributeError, KeyError):
                 all_ok = False
 
@@ -240,24 +237,3 @@ class QeElasticWorkChain(WorkChain):
             ),
         )
         return None  # SUCCESS
-
-
-@calcfunction
-def _combine_elastic_result(fit_data):
-    """Fit the elastic tensor inside a calcfunction (provenance-safe).
-
-    All fit inputs travel in a single ``Dict`` (JSON-serialisable, no
-    numpy arrays) to avoid ``orm.List`` equality pitfalls in AiiDA's
-    link validation. QE stresses are fitted with the default
-    compression→tension flip (positive = compression, like ABACUS /
-    VASP) — verify the raw stress sign before trusting the result.
-    """
-    from aiida_uranium_workflow.utils.elastic import fit_elastic_from_stress
-
-    data = fit_data.get_dict()
-    result = fit_elastic_from_stress(
-        data["strain_voigts"],
-        data["stress_tensors"],
-        crystal_system=data.get("crystal_system"),
-    )
-    return orm.Dict(dict=result)

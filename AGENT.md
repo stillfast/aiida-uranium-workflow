@@ -156,3 +156,9 @@ AiiDA 工作流编排库：用统一 JSON 驱动 ABACUS / VASP / FLEUR 上的 DF
 ABACUS relax_new 以离子末步可动方向的最大力分量绝对值为准。
 force_check_passed 是后续静态力模长诊断，不能代替离子收敛状态。
 超胞单个失败时保存成功点和失败清单，整批退出码为 300。
+
+## 弹性和 EOS 回归约定
+
+弹性张量拟合共用 `utils.elastic.fit_elastic_data`，保留 fit_data 输入链接及缺失、重试索引。
+ABACUS EOS 按相对体积步长取点，QE 按晶格线性步长取点，扫描和输出平衡结构均保持分数坐标。
+改动后用双原子晶胞验证。FLEUR EOS 继续调用插件。

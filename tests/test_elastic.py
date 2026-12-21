@@ -193,7 +193,9 @@ class TestApplyDeformationMatrix:
         structure.append_atom(position=[0.0, 0.0, 0.0], symbols=["U"], name="U-1")
         deformed = apply_deformation_matrix(structure, np.eye(3) * 1.01)
         assert deformed.get_symbols_set() == {"U"}
-        np.testing.assert_allclose(np.asarray(deformed.cell), self.CELL * 1.01, atol=1e-10)
+        np.testing.assert_allclose(
+            np.asarray(deformed.cell), self.CELL * 1.01, atol=1e-10
+        )
 
 
 class TestFitElasticFromStress:
@@ -523,6 +525,26 @@ def test_crystal_system_accepts_fleur_kind_names():
 
     from aiida_uranium_workflow.utils.elastic import crystal_system_of
 
-    structure = orm.StructureData(cell=[[3.45, 0.0, 0.0], [0.0, 3.45, 0.0], [0.0, 0.0, 3.45]])
+    structure = orm.StructureData(
+        cell=[[3.45, 0.0, 0.0], [0.0, 3.45, 0.0], [0.0, 0.0, 3.45]]
+    )
     structure.append_atom(position=(0.0, 0.0, 0.0), symbols=["U"], name="U-1")
     assert crystal_system_of(structure) == "cubic"
+
+
+def test_fit_data_tracks_missing_and_rejects_unpaired_energy():
+    from aiida_uranium_workflow.utils.elastic import fit_elastic_data
+
+    strains = _strain_set()
+    data = dict(
+        strain_voigts=strains,
+        energies_ev=_synthesize_energies(_known_cubic(), strains, 40.0),
+        volume_ang3=40.0,
+        missing_indices=[len(strains)],
+    )
+    result = fit_elastic_data(data)
+    assert result["elastic_tensor_gpa"][0][1] == pytest.approx(120, abs=1e-3)
+    assert result["missing_indices"] == [len(strains)]
+    data["energies_ev"] = data["energies_ev"][:-1]
+    with pytest.raises(ValueError, match="Each strain"):
+        fit_elastic_data(data)

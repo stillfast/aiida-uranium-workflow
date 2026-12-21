@@ -31,8 +31,8 @@ Layout::
 
 from __future__ import annotations
 
+from .common import EnergyElasticWorkChain
 from aiida import orm
-from aiida.engine import WorkChain, calcfunction
 from aiida.plugins import WorkflowFactory
 
 _PluginBaseWorkChain = WorkflowFactory("abacus.base")
@@ -44,7 +44,7 @@ _PluginBaseWorkChain = WorkflowFactory("abacus.base")
 MIN_ENERGY_POINTS = 28
 
 
-class AbacusEnergyElasticWorkChain(WorkChain):
+class AbacusEnergyElasticWorkChain(EnergyElasticWorkChain):
     """Compute elastic constants of a structure with ABACUS (energy method)."""
 
     @classmethod
@@ -99,33 +99,6 @@ class AbacusEnergyElasticWorkChain(WorkChain):
         spec.exit_code(300, "ERROR_CHILD", "A strain cell failed.")
         spec.exit_code(305, "ERROR_PARSER", "Failed to fit the elastic tensor.")
 
-    def generate_deformations(self):
-        """Create the deformed structures and record their strains."""
-        from aiida_uranium_workflow.utils.elastic import (
-            apply_deformation_matrix,
-            generate_deformations,
-        )
-
-        norm = list(self.inputs.norm_strains.get_list()) if "norm_strains" in self.inputs else []
-        shear = (
-            list(self.inputs.shear_strains.get_list()) if "shear_strains" in self.inputs else []
-        )
-        combined = (
-            list(self.inputs.combined_strains.get_list())
-            if "combined_strains" in self.inputs
-            else []
-        )
-        deformations = generate_deformations(norm, shear, combined)
-        self.ctx.strain_voigts = [d[0] for d in deformations]
-        self.ctx.deformation_labels = [d[2] for d in deformations]
-        self.ctx.deformed_structures = [
-            apply_deformation_matrix(self.inputs.structure, d[1]) for d in deformations
-        ]
-        self.report(
-            f"generated {len(deformations)} deformed structures "
-            f"(norm={norm}, shear={shear}, combined={len(combined)} modes)"
-        )
-
     def _child_inputs(self, structure) -> dict:
         """Compose an ``abacus.base`` fixed-lattice SCF for a deformed cell."""
         base = dict(self.inputs.base)
@@ -147,68 +120,8 @@ class AbacusEnergyElasticWorkChain(WorkChain):
             self.report(f"submitted {running.process_label} pk={running.pk} for {idx}")
             self.to_context(**{f"scf_{idx}": running})
 
-    def gather_results(self):
-        """Collect the total energies and fit the elastic tensor."""
-        from aiida_uranium_workflow.utils.elastic import crystal_system_of
+    min_points = MIN_ENERGY_POINTS
 
-        strain_voigts = []
-        energies_ev = []
-        missing = []
-        for idx in range(len(self.ctx.deformed_structures)):
-            child = getattr(self.ctx, f"scf_{idx}", None)
-            energy = None
-            if child is not None and child.is_finished_ok:
-                try:
-                    energy = child.outputs.misc.get_dict().get("total_energy")
-                except (AttributeError, KeyError):
-                    energy = None
-            if energy is None:
-                missing.append(idx)
-                continue
-            # Keep strain and energy paired: a dropped cell must never shift
-            # the strain of the cells after it.
-            strain_voigts.append(self.ctx.strain_voigts[idx].tolist())
-            energies_ev.append(float(energy))
-
-        if missing:
-            self.report(f"no energy from cells {missing}")
-            if not self.inputs.allow_missing.value:
-                return self.exit_codes.ERROR_CHILD
-        if len(energies_ev) < MIN_ENERGY_POINTS:
-            self.report(
-                f"only {len(energies_ev)}/{len(self.ctx.deformed_structures)} energies "
-                f"available — need at least {MIN_ENERGY_POINTS} for a fit"
-            )
-            return self.exit_codes.ERROR_PARSER
-
-        self.out(
-            "output_parameters",
-            _fit_elastic_result(
-                orm.Dict(
-                    dict={
-                        "strain_voigts": strain_voigts,
-                        "energies_ev": energies_ev,
-                        "volume_ang3": self.inputs.structure.get_cell_volume(),
-                        "crystal_system": crystal_system_of(self.inputs.structure),
-                        "missing_indices": missing,
-                    }
-                )
-            ),
-        )
-        return None  # SUCCESS
-
-
-@calcfunction
-def _fit_elastic_result(fit_data):
-    """Fit the tensor inside a calcfunction (provenance-safe)."""
-    from aiida_uranium_workflow.utils.elastic import fit_elastic_from_energy
-
-    data = fit_data.get_dict()
-    result = fit_elastic_from_energy(
-        data["strain_voigts"],
-        data["energies_ev"],
-        volume_ang3=float(data["volume_ang3"]),
-        crystal_system=data.get("crystal_system"),
-    )
-    result["missing_indices"] = data["missing_indices"]
-    return orm.Dict(dict=result)
+    @staticmethod
+    def energy_ev(child):
+        return float(child.outputs.misc.get_dict()["total_energy"])

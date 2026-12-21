@@ -47,7 +47,7 @@ input.json  ──►  aiida-uranium run     ──►  WorkChains in AiiDA
 | `magmom`          |   ✓    |  ✓   |   ✓   |
 | `banddos`         |   ✓    |  ✓   |   ✓   |
 | `relax`           |   ✓*   |  ✓*  |   ✓*  |
-| `elastic`         |   ✓    |      |   ✓   |
+| `elastic`         |   ✓    |  ✓   |   ✓   |
 | `eos`             |   ✓    |      |   ✓   |
 | `phonopy`         |   ✓    |  ✓†  |   ✓   |
 
@@ -199,3 +199,15 @@ New summaries link the available ABACUS misc nodes directly. Existing archives
 remain readable with their original links. Finish active scans before upgrading,
 then restart the daemon before new submissions because the outline and
 calcfunction inputs have changed. No entry point refresh is needed.
+
+## Elastic and EOS reproducibility
+
+The elastic calcfunction delegates to `utils.elastic.fit_elastic_data`.
+Pass the archived `fit_data` dictionary to the same function for an offline
+refit. The stress convention is compression-positive at input. FLEUR SCF
+energies are converted from Hartree, while relaxation energies are already eV.
+
+ABACUS uses a geometric volume grid and QE a linear lattice grid. Both
+scale the cell and positions together, preserving fractional coordinates.
+Check earlier multi-site scans for fixed Cartesian positions before reuse.
+FLEUR continues to use the independent `fleur.eos` plugin.

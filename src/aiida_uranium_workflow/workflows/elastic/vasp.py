@@ -87,11 +87,11 @@ Layout::
 
 from __future__ import annotations
 
-from typing import Any, Dict
-
+from .common import fit_result as _combine_elastic_result
 from aiida import orm
-from aiida.engine import WorkChain, calcfunction
+from aiida.engine import WorkChain
 from aiida.plugins import WorkflowFactory
+from typing import Any, Dict
 
 # The aiida-vasp v2 ``VaspWorkChain`` (``vasp.v2.vasp`` entry point) and
 # the ``VaspRelaxWorkChain`` (``vasp.v2.relax``) used for the optional
@@ -529,31 +529,3 @@ class VaspElasticWorkChain(WorkChain):
             ),
         )
         return None  # SUCCESS
-
-
-@calcfunction
-def _combine_elastic_result(fit_data):
-    """Fit the elastic tensor inside a calcfunction (provenance-safe).
-
-    All fit inputs travel in a single ``Dict`` (JSON-serialisable, no
-    numpy arrays) to avoid ``orm.List`` equality pitfalls in AiiDA's
-    link validation. VASP stresses are fitted with the default
-    compression→tension flip — VASP reports positive = compression,
-    exactly like ABACUS (verified against real OUTCAR/vasprun output:
-    a compressed cell shows positive stress).
-    """
-    from aiida_uranium_workflow.utils.elastic import fit_elastic_from_stress
-
-    data = fit_data.get_dict()
-    result = fit_elastic_from_stress(
-        data["strain_voigts"],
-        data["stress_tensors"],
-        crystal_system=data.get("crystal_system"),
-    )
-    # Carry the equilibrium-lattice provenance into the result so a report
-    # can tell an equilibrium-lattice tensor from one fitted on the
-    # unrelaxed input cell.
-    source = data.get("equilibrium_structure_source", "input")
-    result["equilibrium_structure_source"] = source
-    result["lattice_relaxed"] = source == "lattice_relax"
-    return orm.Dict(dict=result)

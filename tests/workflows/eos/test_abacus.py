@@ -40,9 +40,7 @@ def _make_workchain(aiida_profile_clean):
     structure = orm.StructureData(ase=bulk("U", "bcc", a=3.45, cubic=True))
     assert len(structure.sites) == 2
     runner = get_manager().get_runner()
-    return instantiate_process(
-        runner, AbacusEosWorkChain, structure=structure, base={}
-    )
+    return instantiate_process(runner, AbacusEosWorkChain, structure=structure, base={})
 
 
 def _stub_child(total_energy: float, volume: float):
@@ -195,3 +193,43 @@ def test_collect_fit_too_few_points_returns_error_child(aiida_profile_clean):
     exit_code = process.collect_fit()
     assert exit_code == process.exit_codes.ERROR_CHILD
     assert 1 < MIN_EOS_POINTS  # sanity: the test setup really is too few
+
+
+def test_scaled_cell_keeps_fractional_coordinates(aiida_profile_clean):
+    from aiida_uranium_workflow.workflows.eos.abacus import scale_structure
+
+    cell = orm.StructureData(cell=[[3, 0, 0], [0, 4, 0], [1, 0, 5]])
+    cell.append_atom(position=[0, 0, 0], symbols="U")
+    cell.append_atom(position=[2, 2, 2.5], symbols="U")
+    scaled = scale_structure(cell, 1.2)
+    assert scaled.sites[1].position == pytest.approx([2.4, 2.4, 3.0])
+    assert scaled.get_cell_volume() == pytest.approx(60 * 1.2**3)
+    assert cell.sites[1].position == pytest.approx([2, 2, 2.5])
+
+
+def test_qe_linear_grid_and_fit(aiida_profile_clean):
+    pytest.importorskip("aiida_quantumespresso")
+    from aiida_uranium_workflow.workflows.eos.qe import QeEosWorkChain
+    from ase.eos import birchmurnaghan
+
+    structure = _make_workchain(aiida_profile_clean).inputs.structure
+    process = instantiate_process(
+        get_manager().get_runner(), QeEosWorkChain, structure=structure, base={}
+    )
+    process.generate_structures()
+    assert process.ctx.scales == pytest.approx([0.98 + i * 0.005 for i in range(9)])
+    for i, cell in enumerate(process.ctx.scaled_structures):
+        energy = birchmurnaghan(
+            cell.get_cell_volume(), -10.0, 1.0, 4.0, structure.get_cell_volume()
+        )
+        process.ctx[f"scf_{i}"] = SimpleNamespace(
+            is_finished_ok=True,
+            inputs=SimpleNamespace(pw=SimpleNamespace(structure=cell)),
+            outputs=SimpleNamespace(
+                output_parameters=orm.Dict(dict={"energy": float(energy)})
+            ),
+        )
+    assert process.collect_fit() is None
+    result = process.outputs["output_parameters"].get_dict()
+    assert result["volume_gs"] == pytest.approx(structure.get_cell_volume())
+    assert result["bulk_modulus"] == pytest.approx(160.217733)

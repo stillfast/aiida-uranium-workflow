@@ -73,12 +73,13 @@ Layout::
 
 from __future__ import annotations
 
-import copy
+from .common import fit_result as _combine_elastic_result
+from aiida import orm
+from aiida.engine import while_, WorkChain
+from aiida.plugins import WorkflowFactory
 from typing import Any, Dict
 
-from aiida import orm
-from aiida.engine import WorkChain, calcfunction, while_
-from aiida.plugins import WorkflowFactory
+import copy
 
 # The plugin's own ``abacus.base`` / ``abacus.relax`` entry points.
 _PluginBaseWorkChain = WorkflowFactory("abacus.base")
@@ -429,11 +430,7 @@ class AbacusElasticWorkChain(WorkChain):
 
     def _retry_failed(self) -> bool:
         """Whether failed strained cells are re-submitted."""
-        return (
-            self.inputs.retry_failed.value
-            if "retry_failed" in self.inputs
-            else True
-        )
+        return self.inputs.retry_failed.value if "retry_failed" in self.inputs else True
 
     def _child_ok(self, idx: int) -> bool:
         """Whether the current child of ``idx`` finished successfully."""
@@ -618,9 +615,7 @@ class AbacusElasticWorkChain(WorkChain):
             pairs.append((strain_voigts[idx], [list(row) for row in stress], idx))
 
         allow_missing = (
-            self.inputs.allow_missing.value
-            if "allow_missing" in self.inputs
-            else True
+            self.inputs.allow_missing.value if "allow_missing" in self.inputs else True
         )
         if failed and not allow_missing:
             self.report(
@@ -666,30 +661,3 @@ class AbacusElasticWorkChain(WorkChain):
             ),
         )
         return None  # SUCCESS
-
-
-@calcfunction
-def _combine_elastic_result(fit_data):
-    """Fit the elastic tensor inside a calcfunction (provenance-safe).
-
-    All fit inputs travel in a single ``Dict`` (JSON-serialisable, no
-    numpy arrays) to avoid ``orm.List`` equality pitfalls in AiiDA's
-    link validation.
-    """
-    from aiida_uranium_workflow.utils.elastic import fit_elastic_from_stress
-
-    data = fit_data.get_dict()
-    result = fit_elastic_from_stress(
-        data["strain_voigts"],
-        data["stress_tensors"],
-        crystal_system=data.get("crystal_system"),
-    )
-    source = data.get("equilibrium_structure_source", "input")
-    result["equilibrium_structure_source"] = source
-    result["lattice_relaxed"] = source == "lattice_relax"
-    # provenance of a partially salvaged tensor: which deformation states
-    # were fitted, which ones were dropped, and which ones needed a retry
-    for key in ("strain_indices", "missing_indices", "retried_indices"):
-        if key in data:
-            result[key] = data[key]
-    return orm.Dict(dict=result)

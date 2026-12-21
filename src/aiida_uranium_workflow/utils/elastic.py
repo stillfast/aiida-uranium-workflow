@@ -536,3 +536,31 @@ def _elastic_result(ct, method: str) -> Dict[str, Any]:
         "universal_anisotropy": _safe(lambda: ct.universal_anisotropy),
         "poisson_ratio": _safe(lambda: ct.homogeneous_poisson),
     }
+
+
+def fit_elastic_data(data: dict) -> dict:
+    """Fit the same serialised strain pairs in live runs and archive replay."""
+    strains = data["strain_voigts"]
+    if ("energies_ev" in data) == ("stress_tensors" in data):
+        raise ValueError("Expected either energies or stresses")
+    energy = "energies_ev" in data
+    values = data["energies_ev" if energy else "stress_tensors"]
+    if len(values) != len(strains):
+        raise ValueError("Each strain must have one observation")
+    system = data.get("crystal_system")
+    if energy:
+        result = fit_elastic_from_energy(
+            strains, values, float(data["volume_ang3"]), crystal_system=system
+        )
+    else:
+        result = fit_elastic_from_stress(strains, values, crystal_system=system)
+    if "equilibrium_structure_source" in data:
+        source = data["equilibrium_structure_source"]
+        result.update(
+            equilibrium_structure_source=source,
+            lattice_relaxed=source == "lattice_relax",
+        )
+    for key in ("strain_indices", "missing_indices", "retried_indices"):
+        if key in data:
+            result[key] = data[key]
+    return result

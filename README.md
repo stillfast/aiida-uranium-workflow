@@ -181,3 +181,21 @@ testing, how to add a method) and `docs/` for the design notes.
 ## License
 
 MIT
+
+### Vacancy and supercell workflows
+
+The entry points remain `uranium.defects.abacus` and `uranium.supercell.abacus`.
+For single-basis vacancies put the host and final SCF parameters in `base`,
+set `wf_parameters.mode` to `relax` and supply a nonempty `relax` Dict
+with the ionic grid and parameter overrides. The plugin uses `base_final_scf`
+after relaxation. Set the radius in Å in `relax_settings.selective_relax_radius`.
+The final SCF force norm is a diagnostic. For ABACUS relax_new the ionic
+criterion uses the largest absolute free Cartesian component at the final ionic step.
+
+The supercell scan links generated structures to their transformation and
+returns available results even for exit 300. Filter on each cell's status.
+An explicit cell threshold wins over `scf_thr_per_atom * N`.
+New summaries link the available ABACUS misc nodes directly. Existing archives
+remain readable with their original links. Finish active scans before upgrading,
+then restart the daemon before new submissions because the outline and
+calcfunction inputs have changed. No entry point refresh is needed.

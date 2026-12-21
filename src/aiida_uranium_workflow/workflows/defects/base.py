@@ -121,7 +121,7 @@ def _create_defect_structure(host, defect: dict):
 
 
 @calcfunction
-def _summarize_defect_cells_cf(summary):
+def _summarize_defect_cells_cf(summary, **energy_sources):
     """Compute the per-cell formation energies and build output_parameters.
 
     ``summary`` is ``{"mode": str, "defect": {...}, "cells": [
@@ -147,46 +147,25 @@ def _summarize_defect_cells_cf(summary):
     )
 
     cells_out = []
-    for cell in data.get("cells", []):
+    for index, cell in enumerate(data.get("cells", [])):
+        # ABACUS returns both final energies as misc nodes. Preserve the
+        # direct links in provenance; other plugins provide parsed scalars.
+        record = dict(cell)
+        host = record.pop("energy_host_ev")
+        defect_energy = record.pop("energy_defect_ev")
+        if f"host_{index}" in energy_sources:
+            host = energy_sources[f"host_{index}"].get_dict()["total_energy"]
+            defect_energy = energy_sources[f"defect_{index}"].get_dict()["total_energy"]
         res = formation_energy(
-            cell["energy_defect_ev"],
-            cell["energy_host_ev"],
+            defect_energy,
+            host,
             host_natoms=cell["host_natoms"],
             defect_natoms=cell["defect_natoms"],
         )
-        res.update(
-            {
-                "label": cell.get("label"),
-                "matrix": cell.get("matrix"),
-                "kpoints_mesh": cell.get("kpoints_mesh"),
-                "kpoints_distance": cell.get("kpoints_distance"),
-                # per-child runtime for the report (wall time / SCF steps)
-                "time_host_s": cell.get("time_host_s"),
-                "time_defect_s": cell.get("time_defect_s"),
-                "time_total_s": cell.get("time_total_s"),
-                "scf_steps_host": cell.get("scf_steps_host"),
-                "scf_steps_defect": cell.get("scf_steps_defect"),
-                "final_max_force_ev_perA": cell.get("final_max_force_ev_perA"),
-                "final_max_force_component_ev_perA": cell.get(
-                    "final_max_force_component_ev_perA"
-                ),
-                "final_max_stress_kbar": cell.get("final_max_stress_kbar"),
-                "force_cutoff_ev_perA": cell.get("force_cutoff_ev_perA"),
-                "stress_cutoff_kbar": cell.get("stress_cutoff_kbar"),
-                "force_check_passed": cell.get("force_check_passed"),
-                "stress_check_passed": cell.get("stress_check_passed"),
-                "host_pk": cell.get("host_pk"),
-                "defect_pk": cell.get("defect_pk"),
-                "scf": cell.get("scf") or {},
-                "mode": mode,
-                # per-leg mode: the perfect host cell only runs an SCF
-                "host_mode": cell.get("host_mode"),
-                "defect_mode": cell.get("defect_mode"),
-                "defect": defect,
-                "status": "ok",
-            }
-        )
-        cells_out.append(res)
+        # Forward diagnostics without maintaining a duplicate field list.
+        record.update(res)
+        record.update(mode=mode, defect=defect, status="ok")
+        cells_out.append(record)
 
     out: Dict[str, Any] = {
         "workflow": "defects",
@@ -460,6 +439,7 @@ class DefectsWorkChainBase(WorkChain):
         failed scan still yields the formation energies of the cells that
         did finish — see the module docstring.
         """
+        sources = {}
         cells_data = []
         ok_cells = []
         failures = []
@@ -595,6 +575,14 @@ class DefectsWorkChainBase(WorkChain):
                 if max_stress is None or stress_cutoff is None
                 else bool(float(max_stress) <= float(stress_cutoff))
             )
+            host_misc = getattr(getattr(host_wc, "outputs", None), "misc", None)
+            defect_misc = getattr(getattr(defect_wc, "outputs", None), "misc", None)
+            if all(
+                isinstance(m, orm.Dict) and m.get_dict().get("total_energy") == energy
+                for m, energy in ((host_misc, e_host), (defect_misc, e_defect))
+            ):
+                sources[f"host_{len(cells_data)}"] = host_misc
+                sources[f"defect_{len(cells_data)}"] = defect_misc
             cells_data.append(
                 {
                     "label": cell["label"],
@@ -638,6 +626,9 @@ class DefectsWorkChainBase(WorkChain):
                     "stress_check_passed": stress_passed,
                     "host_pk": getattr(host_wc, "pk", None),
                     "defect_pk": getattr(defect_wc, "pk", None),
+                    "host_uuid": getattr(host_wc, "uuid", None),
+                    "defect_uuid": getattr(defect_wc, "uuid", None),
+                    "post_scf_norm_passed": force_passed,
                 }
             )
 
@@ -661,7 +652,8 @@ class DefectsWorkChainBase(WorkChain):
                         "failures": failures,
                         "n_cells_requested": len(self.ctx.cells),
                     }
-                )
+                ),
+                **sources,
             )
             # ``result`` is a calcfunction output — a stored node — so it
             # can be returned as a WorkChain output (creating an unstored
@@ -723,27 +715,10 @@ class DefectsWorkChainBase(WorkChain):
         return None
 
     def _effective_scf_thr(self, n_atoms: int, scf_overrides=None):
-        """Effective ``scf_thr`` for a cell of ``n_atoms`` atoms (or None).
+        """Return the optional cell-specific density threshold."""
+        from aiida_uranium_workflow.utils.cell_metrics import scaled_threshold
 
-        With ``scf_thr_per_atom = k`` the threshold is ``k × N_atom`` —
-        **no floor, no cap**: the point is that a 1000-atom cell may run at
-        ~1e-3 while a 16-atom cell stays at ~1e-5 (the density error that
-        matters for E_f is per atom, and E_f = N·Δε amplifies whatever the
-        host and defect fail to cancel). An explicit per-cell ``scf_thr``
-        always wins over the formula, so the old override keeps its meaning.
-
-        Returns ``None`` when the switch is off — the report then prints
-        ``—`` for runs that predate it.
-        """
-        per_atom = self._scf_thr_per_atom()
-        if per_atom is None:
-            return None
-        explicit = (scf_overrides or {}).get("scf_thr")
-        if explicit is not None:
-            return float(explicit)
-        # ``.12g`` keeps 1e-6 × 432 at 0.000432 rather than
-        # 0.00043200000000000006 in the ABACUS INPUT file.
-        return float(f"{per_atom * n_atoms:.12g}")
+        return scaled_threshold(self._scf_thr_per_atom(), n_atoms, scf_overrides)
 
     def _resolve_cells(self) -> list:
         """Return the per-cell specs for this WorkChain.

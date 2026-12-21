@@ -148,3 +148,11 @@ AiiDA 工作流编排库：用统一 JSON 驱动 ABACUS / VASP / FLEUR 上的 DF
   monkeypatch 到可写 tmp 目录。
 - 参考数据：`aiida-uranium-scripts/banddos/nosoc/band.json`（pks：abacus
   `2843fc22`/`89c921e8`、fleur `a91c3e15`）可用于 band-compare 演示。
+
+## 11. 缺陷与超胞
+
+保持 uranium.defects.abacus 和 uranium.supercell.abacus 入口。汇总 calcfunction
+保留原 Dict 输入，按可用性附加有来源的 misc 节点以记录能量依赖。
+ABACUS relax_new 以离子末步可动方向的最大力分量绝对值为准。
+force_check_passed 是后续静态力模长诊断，不能代替离子收敛状态。
+超胞单个失败时保存成功点和失败清单，整批退出码为 300。

@@ -9,7 +9,7 @@ The child mode follows the preset's ``calculation``: ``scf`` by default,
 or e.g. ``nscf`` to diagonalise once on a charge density supplied via
 ``init_chg file`` (+ ``read_file_dir``).
 
-Outline: generate_supercells → submit_scfs → inspect_scfs →
+Outline: generate_supercells → submit_scfs →
 collect_results.
 
 Exit codes
@@ -163,9 +163,23 @@ def make_supercell_structure(structure, matrix):
 
 
 @calcfunction
-def _collect_supercell_results(results: orm.Dict) -> orm.Dict:
-    """Package the per-supercell SCF results into a JSON-safe Dict."""
-    return orm.Dict(dict=dict(results))
+def _expand_cell(structure: orm.StructureData, spec: orm.Dict) -> orm.StructureData:
+    """Link a generated cell to its parent lattice and transformation."""
+    return make_supercell_structure(structure, spec.get_dict()["matrix"])
+
+
+@calcfunction
+def _collect_supercell_results(results: orm.Dict, **sources) -> orm.Dict:
+    """Link available SCF misc nodes to the scan and check energy units (eV)."""
+    from math import isclose
+
+    data = results.get_dict()
+    for i, cell in enumerate(data["cells"]):
+        if f"scf_{i}" in sources:
+            energy = sources[f"scf_{i}"].get_dict()["total_energy"]
+            if not isclose(cell["energy"], energy, rel_tol=1e-10, abs_tol=1e-7):
+                raise ValueError(f"Inconsistent energy for {cell['label']}")
+    return orm.Dict(dict=data)
 
 
 class SupercellScfWorkChain(WorkChain):
@@ -219,7 +233,6 @@ class SupercellScfWorkChain(WorkChain):
         spec.outline(
             cls.generate_supercells,
             cls.submit_scfs,
-            cls.inspect_scfs,
             cls.collect_results,
         )
 
@@ -253,7 +266,7 @@ class SupercellScfWorkChain(WorkChain):
                 self.report(f"supercell entry {idx} has no valid 3×3 matrix; skipping")
                 continue
             label = str(entry.get("label") or f"cell{idx}")
-            structure = make_supercell_structure(self.inputs.structure, matrix)
+            structure = _expand_cell(self.inputs.structure, orm.Dict(dict={"matrix":matrix}))
             natoms = len(structure.sites)
             if memory_settings is not None:
                 exit_code = self._check_memory(label, natoms, memory_settings)
@@ -328,7 +341,7 @@ class SupercellScfWorkChain(WorkChain):
 
     def _scf_inputs_for(self, cell, base):
         """Merge the per-supercell SCF overrides on top of the base."""
-        import json
+        from copy import deepcopy
 
         entry = cell["entry"]
         # Base top-level keys (kpoints / kpoints_distance / pseudo_family
@@ -348,7 +361,7 @@ class SupercellScfWorkChain(WorkChain):
         pnode = base_abacus.get("parameters")
         if pnode is not None:
             params = pnode.get_dict() if hasattr(pnode, "get_dict") else dict(pnode)
-        params = json.loads(json.dumps(params))  # JSON-safe deep copy
+        params = deepcopy(params)
         pinput = params.setdefault("input", {})
         for key in _SCF_OVERRIDE_KEYS:
             if key in entry:
@@ -409,50 +422,10 @@ class SupercellScfWorkChain(WorkChain):
         return float(inputs.scf_thr_per_atom.value)
 
     def _effective_scf_thr(self, n_atoms: int, entry=None):
-        """Effective ``scf_thr`` of a cell with ``n_atoms`` atoms (or None).
+        """Return the optional cell-specific density threshold."""
+        from aiida_uranium_workflow.utils.cell_metrics import scaled_threshold
 
-        ``scf_thr = k × N_atom`` with no floor or cap; an explicit
-        per-cell ``scf_thr`` in the supercell entry always wins. Returns
-        ``None`` when the switch is off (the report prints ``—``).
-        """
-        per_atom = self._scf_thr_per_atom()
-        if per_atom is None:
-            return None
-        explicit = (entry or {}).get("scf_thr")
-        if explicit is not None:
-            return float(explicit)
-        # ``.12g`` keeps 1e-6 × 432 at 0.000432 rather than 0.00043200000000000006.
-        return float(f"{per_atom * n_atoms:.12g}")
-
-    def inspect_scfs(self):
-        """Record which supercell SCFs failed, then keep going.
-
-        A parameter scan (see the ``pexsi_*`` verification steps) routinely
-        contains cells that are *expected* to fail — a pole count outside
-        PEXSI's table, a solve that cannot converge. Aborting here would
-        throw away the successful cells and leave the whole WorkChain
-        without ``output_parameters``, so the report/collector could not
-        show anything. Instead the failures are noted, ``collect_results``
-        still writes every cell into the output Dict, and the WorkChain
-        returns ``ERROR_CHILD`` at the very end so the batch is still
-        flagged as failed.
-        """
-        failed = []
-        for cell in self.ctx.cells:
-            child = getattr(self.ctx, f"scf_{cell['idx']}", None)
-            if child is None or not child.is_finished_ok:
-                failed.append(cell["label"])
-                self.report(
-                    f"supercell {cell['label']} SCF failed "
-                    f"(pk={getattr(child, 'pk', None)}, "
-                    f"exit={getattr(child, 'exit_status', None)})"
-                )
-        self.ctx.failed_cells = failed
-        if failed:
-            self.report(f"{len(failed)}/{len(self.ctx.cells)} supercell SCF(s) failed: {failed}")
-        else:
-            self.report("all supercell SCFs finished OK")
-        return None
+        return scaled_threshold(self._scf_thr_per_atom(), n_atoms, entry)
 
     def collect_results(self):
         """Collect energies / volumes / SCF stats and package results.
@@ -463,11 +436,16 @@ class SupercellScfWorkChain(WorkChain):
         """
         from aiida_uranium_workflow.utils.parsers import fetch_summary
 
+        sources = {}
         results = {"workflow": "supercell", "backend": "abacus", "cells": []}
         for cell in self.ctx.cells:
             child = getattr(self.ctx, f"scf_{cell['idx']}")
-            summary = fetch_summary(child, "abacus")
+            # A failed child may still have a partial total energy.
+            summary = fetch_summary(child, "abacus") if child.exit_status == 0 else {}
             energy = summary.get("energy_ev")
+            misc = getattr(getattr(child, "outputs", None), "misc", None)
+            if energy is not None and isinstance(misc, orm.Dict) and "total_energy" in misc.get_dict():
+                sources[f"scf_{len(results['cells'])}"] = misc
             volume = float(cell["structure"].get_cell_volume())
             natoms = len(cell["structure"].sites)
             entry = {
@@ -486,6 +464,7 @@ class SupercellScfWorkChain(WorkChain):
                 # the scf_thr_per_atom switch is off — the report prints —).
                 "scf_thr": self._effective_scf_thr(natoms, cell.get("entry")),
                 "scf_pk": child.pk,
+                "scf_uuid": getattr(child, "uuid", None),
                 "status": "ok" if energy is not None else "failed",
                 "exit_status": getattr(child, "exit_status", None),
             }
@@ -498,7 +477,7 @@ class SupercellScfWorkChain(WorkChain):
         results["n_failed"] = len(failed)
         self.out(
             "output_parameters",
-            _collect_supercell_results(results=orm.Dict(dict=results)),
+            _collect_supercell_results(results=orm.Dict(dict=results), **sources),
         )
         if failed:
             self.report(f"finished with {len(failed)} failed cell(s): {failed}")

@@ -726,7 +726,7 @@ class TestPartialFailureReporting:
             def __init__(self, pk, energy):
                 self.pk = pk
                 self.exit_status = 0 if energy is not None else 302
-                self._energy = energy
+                self._energy = energy if energy is not None else -9.0  # partial output from failed SCF
 
         chain = wc_mod.SupercellScfWorkChain
         process = object.__new__(chain)

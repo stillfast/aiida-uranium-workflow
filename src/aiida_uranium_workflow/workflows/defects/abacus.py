@@ -285,6 +285,36 @@ class AbacusDefectsWorkChain(DefectsWorkChainBase):
                 f"({self._scf_thr_per_atom():g} × {len(structure.sites)} atoms)"
             )
 
+        # Match the host and final defect SCF. Only the ionic leg may override this mesh.
+        std_kpoints = kpoints if kpoints is not None else base.get("kpoints")
+        std_distance = base.get("kpoints_distance")
+
+        def _namespace(params_dict, *, retry=True):
+            ns: Dict[str, Any] = {
+                "abacus": {
+                    "code": base["abacus"]["code"],
+                    "parameters": orm.Dict(dict=params_dict),
+                },
+            }
+            if "pseudos" in base["abacus"]:
+                ns["abacus"]["pseudos"] = base["abacus"]["pseudos"]
+            child_metadata = dict(base["abacus"].get("metadata") or {})
+            child_options = self._child_options(base)
+            require_partition(child_options, base["abacus"]["code"], label)
+            if child_options:
+                child_metadata["options"] = child_options
+            if child_metadata:
+                ns["abacus"]["metadata"] = child_metadata
+            if std_kpoints is not None:
+                ns["kpoints"] = std_kpoints
+            elif std_distance is not None:
+                ns["kpoints_distance"] = std_distance
+            if "pseudo_family" in base:
+                ns["pseudo_family"] = base["pseudo_family"]
+            ns["max_iterations"] = orm.Int(self._child_max_iterations(retry=retry))
+            return ns
+
+
         if mode == "relax":
             # abacus.relax: structure at top level, the relax SCF base in
             # the ``base`` namespace, relaxation settings in
@@ -343,45 +373,6 @@ class AbacusDefectsWorkChain(DefectsWorkChainBase):
                         f"{sum(1 for f in flags if f[0])}/{len(flags)} atoms movable"
                     )
 
-            # K-points inherited by both legs: per-cell override, then the
-            # base preset's mesh / distance.
-            std_kpoints = kpoints if kpoints is not None else base.get("kpoints")
-            std_distance = (
-                None if std_kpoints is not None else base.get("kpoints_distance")
-            )
-
-            def _namespace(params_dict, *, retry=True):
-                ns: Dict[str, Any] = {
-                    "abacus": {
-                        "code": base["abacus"]["code"],
-                        "parameters": orm.Dict(dict=params_dict),
-                    },
-                }
-                # Explicit per-kind pseudopotential/orbital nodes (used by the
-                # mixed-basis defect run: U_dzp movable / U_sz frozen).
-                if "pseudos" in base["abacus"]:
-                    ns["abacus"]["pseudos"] = base["abacus"]["pseudos"]
-                child_metadata = dict(base["abacus"].get("metadata") or {})
-                child_options = self._child_options(base)
-                require_partition(child_options, base["abacus"]["code"], label)
-                if child_options:
-                    child_metadata["options"] = child_options
-                if child_metadata:
-                    ns["abacus"]["metadata"] = child_metadata
-                if std_kpoints is not None:
-                    ns["kpoints"] = std_kpoints
-                elif std_distance is not None:
-                    ns["kpoints_distance"] = std_distance
-                if "pseudo_family" in base:
-                    ns["pseudo_family"] = base["pseudo_family"]
-                # ``abacus.relax`` exposes the base WorkChain namespace, so
-                # the restart budget travels as ``base.max_iterations``.
-                # SCF legs get the plugin's retry ladder (the ``302`` handler
-                # bumps ``scf_nmax`` to 150); the relax leg keeps 0 because a
-                # retry there re-runs the whole relaxation.
-                ns["max_iterations"] = orm.Int(self._child_max_iterations(retry=retry))
-                return ns
-
             base_ns = _namespace(relax_params, retry=False)
             if relax_spec:
                 self._apply_kpoints_override(base_ns, relax_spec)
@@ -420,34 +411,8 @@ class AbacusDefectsWorkChain(DefectsWorkChainBase):
                 )
         else:
             params["input"]["calculation"] = "scf"
-            inputs = {
-                "abacus": {
-                    "code": base["abacus"]["code"],
-                    "parameters": orm.Dict(dict=params),
-                    "structure": structure,
-                },
-            }
-            if "pseudos" in base["abacus"]:
-                inputs["abacus"]["pseudos"] = base["abacus"]["pseudos"]
-            child_metadata = dict(base["abacus"].get("metadata") or {})
-            child_options = self._child_options(base)
-            require_partition(child_options, base["abacus"]["code"], label)
-            if child_options:
-                child_metadata["options"] = child_options
-            if child_metadata:
-                inputs["abacus"]["metadata"] = child_metadata
-            if kpoints is not None:  # per-cell k-mesh override
-                inputs["kpoints"] = kpoints
-            elif "kpoints" in base:
-                inputs["kpoints"] = base["kpoints"]
-            elif "kpoints_distance" in base:
-                inputs["kpoints_distance"] = base["kpoints_distance"]
-            if "pseudo_family" in base:
-                inputs["pseudo_family"] = base["pseudo_family"]
-            # scf mode submits ``abacus.base`` directly → its own top-level
-            # ``max_iterations`` port (2: one handler-triggered retry, which
-            # is what raises ``scf_nmax`` on an unconverged SCF).
-            inputs["max_iterations"] = orm.Int(self._child_max_iterations())
+            inputs = _namespace(params)
+            inputs["abacus"]["structure"] = structure
 
         inputs["metadata"] = {
             "label": f"defects_{label}",

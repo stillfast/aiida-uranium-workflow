@@ -282,6 +282,8 @@ def test_gather_results_force_check(aiida_profile_clean):
     process.generate_structures()
     process.ctx.host_0_wc = _stub_vasp_child(-100.0)
     process.ctx.defect_0_wc = _stub_vasp_child(-90.0, forces=[[0.0, 0.0, 0.2]])
+    # A successful relax child must return its geometry, not only its energy.
+    process.ctx.defect_0_wc.outputs.structure = process.ctx.cells[0]["defect"]
     assert process.gather_results() is None
     cell = process._outputs["output_parameters"].get_dict()["cells"][0]
     assert cell["final_max_force_ev_perA"] == pytest.approx(0.2)

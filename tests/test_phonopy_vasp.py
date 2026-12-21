@@ -278,7 +278,8 @@ def test_run_supercells_submits_one_child_per_displacement(
                 raise AttributeError(item) from exc
 
     class _Process:
-        pass
+        child = VaspPhonopyWorkChain.child
+        force_inputs = staticmethod(VaspPhonopyWorkChain.force_inputs)
 
     process = _Process()
     process.inputs = _Inputs(

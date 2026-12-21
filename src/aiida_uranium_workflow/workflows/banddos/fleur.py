@@ -66,135 +66,36 @@ class FleurBandAndDosWorkChain(WorkChain):
     def define(cls, spec):
         super().define(spec)
 
-        # ---- Top-level inputs ------------------------------------------------
-        spec.input(
-            "structure",
-            valid_type=orm.StructureData,
-            help="Crystal structure (passed to both runs).",
-        )
-        spec.input(
-            "fleur",
-            valid_type=orm.InstalledCode,
-            help="FLEUR code (passed to both runs).",
-        )
-        spec.input(
-            "inpgen",
-            valid_type=orm.InstalledCode,
-            required=False,
-            help="inpgen code (used by the SCF namespace).",
-        )
-        spec.input(
-            "options",
-            valid_type=orm.Dict,
-            help="Parallel scheduler options for FLEUR.",
-        )
-        spec.input(
-            "options_inpgen",
-            valid_type=orm.Dict,
-            required=False,
-            help="Serial scheduler options for inpgen.",
-        )
-        spec.input_namespace("scf", help=(
-            "SCF namespace forwarded to each child FleurBandDosWorkChain. "
-            "Must contain 'wf_parameters' (Dict), 'calc_parameters' "
-            "(Dict), and 'structure' (StructureData). The adapter "
-            "fills in 'fleur' / 'inpgen' / 'options_inpgen' from "
-            "input.json's top-level 'code' mapping before forwarding "
-            "the namespace to each child run."
-        ))
-        spec.input(
-            "scf.wf_parameters",
-            valid_type=orm.Dict,
-            help="FleurBaseWorkChain settings (mode='density', …).",
-        )
-        spec.input(
-            "scf.calc_parameters",
-            valid_type=orm.Dict,
-            help="FLEUR input parameters (kmax / kpt / atom / …).",
-        )
-        spec.input(
-            "scf.structure",
-            valid_type=orm.StructureData,
-            help="Crystal structure (SCF namespace).",
-        )
-        spec.input(
-            "scf.fleur",
-            valid_type=orm.InstalledCode,
-            required=False,
-            help=(
-                "FLEUR code forwarded to the child runs. The adapter "
-                "fills this in from input.json['code']['fleur']."
-            ),
-        )
-        spec.input(
-            "scf.inpgen",
-            valid_type=orm.InstalledCode,
-            required=False,
-            help=(
-                "inpgen code forwarded to the child runs. The adapter "
-                "fills this in from input.json['code']['inpgen']. "
-                "Required by FleurBandDosWorkChain's SCF namespace."
-            ),
-        )
-        spec.input(
-            "scf.options_inpgen",
-            valid_type=orm.Dict,
-            required=False,
-            help="Serial scheduler options for inpgen.",
-        )
-        spec.input(
-            "scf.options",
-            valid_type=orm.Dict,
-            required=False,
-            help=(
-                "Parallel scheduler options for the SCF branch. Without it "
-                "the plugin falls back to 1 MPI and a 6 h walltime, which "
-                "makes a 30-atom SCF take ~70 min per iteration."
-            ),
-        )
-        spec.input(
-            "band_wf",
-            valid_type=orm.Dict,
-            help="wf_parameters for the band run (mode='band').",
-        )
-        spec.input(
-            "dos_wf",
-            valid_type=orm.Dict,
-            help="wf_parameters for the DOS run (mode='dos').",
-        )
-
-        # ---- Outputs ---------------------------------------------------------
-        spec.output(
-            "band_structure",
-            valid_type=orm.BandsData,
-            required=True,
-            help="Bands BandsData from the band-mode child.",
-        )
-        spec.output(
-            "dos",
-            valid_type=orm.XyData,
-            required=True,
-            help="DOS XyData from the DOS-mode child.",
-        )
+        spec.input("structure", valid_type=orm.StructureData)
+        spec.input("fleur", valid_type=orm.InstalledCode)
+        spec.input("inpgen", valid_type=orm.InstalledCode, required=False)
+        spec.input("options", valid_type=orm.Dict)
+        spec.input("options_inpgen", valid_type=orm.Dict, required=False)
+        spec.input_namespace("scf", help="SCF inputs shared by both branches.")
+        spec.input("scf.structure", valid_type=orm.StructureData)
+        for key in ("wf_parameters", "calc_parameters"):
+            spec.input(f"scf.{key}", valid_type=orm.Dict)
+        for key in ("fleur", "inpgen"):
+            spec.input(f"scf.{key}", valid_type=orm.InstalledCode, required=False)
+        for key in ("options", "options_inpgen"):
+            spec.input(f"scf.{key}", valid_type=orm.Dict, required=False)
+        for mode in ("band", "dos"):
+            spec.input(
+                f"{mode}_wf",
+                valid_type=orm.Dict,
+                help=f"FLEUR {mode} workflow parameters.",
+            )
+        spec.output("band_structure", valid_type=orm.BandsData)
+        spec.output("dos", valid_type=orm.XyData)
         spec.output(
             "output_parameters",
             valid_type=orm.Dict,
-            required=True,
-            help=(
-                "Combined summary: fermi_level_band / fermi_level_dos (eV), "
-                "bandgap_band / bandgap_dos, modes, pk maps, statuses."
-            ),
+            help="Branch summaries, Fermi levels (eV) and identifiers.",
         )
-
-        spec.outline(
-            cls.submit_children,
-            cls.gather_results,
-        )
+        spec.outline(cls.submit_children, cls.gather_results)
 
         spec.exit_code(0, "SUCCESS", "band + DOS completed successfully.")
-        spec.exit_code(
-            300, "ERROR_CHILD", "A child FleurBandDosWorkChain failed."
-        )
+        spec.exit_code(300, "ERROR_CHILD", "A child FleurBandDosWorkChain failed.")
         spec.exit_code(
             305,
             "ERROR_PARSER",
@@ -246,43 +147,28 @@ class FleurBandAndDosWorkChain(WorkChain):
         # The SCF namespace must always carry the structure.
         scf["structure"] = self.inputs.structure
 
-        inputs: dict = {
-            "fleur":         self.inputs.fleur,
+        return {
+            "fleur": self.inputs.fleur,
             "wf_parameters": orm.Dict(wf),
-            "options":       self.inputs.options,
-            "scf":           scf,
+            "options": self.inputs.options,
+            "scf": scf,
             "metadata": {
-                "label":       f"fleur-banddos-{mode}",
+                "label": f"fleur-banddos-{mode}",
                 "description": f"FLEUR {mode} run (combined band+DOS wc)",
             },
         }
-        return inputs
 
     def submit_children(self):
         """Submit the band and DOS ``FleurBandDosWorkChain`` instances."""
-        try:
-            band_wf = self.inputs.band_wf.get_dict()
-            dos_wf = self.inputs.dos_wf.get_dict()
-        except (AttributeError, KeyError) as exc:
-            self.report(f"missing band_wf / dos_wf inputs: {exc}")
-            return self.exit_codes.ERROR_PARSER
-
-        try:
-            band_node = self.submit(
-                FleurBandDosWorkChain,
-                **self._build_run_inputs(band_wf, "band"),
-            )
-            dos_node = self.submit(
-                FleurBandDosWorkChain,
-                **self._build_run_inputs(dos_wf, "dos"),
-            )
-        except Exception as exc:
-            self.report(f"submission failed: {exc}")
-            return self.exit_codes.ERROR_CHILD
-
-        self.report(f"submitted band run pk={band_node.pk}")
-        self.report(f"submitted DOS  run pk={dos_node.pk}")
-        self.to_context(band_run=band_node, dos_run=dos_node)
+        for mode in ("band", "dos"):
+            parameters = self.inputs[f"{mode}_wf"].get_dict()
+            inputs = self._build_run_inputs(parameters, mode)
+            try:
+                child = self.submit(FleurBandDosWorkChain, **inputs)
+            except Exception as exc:
+                self.report(f"{mode} submission failed: {exc}")
+                return self.exit_codes.ERROR_CHILD
+            self.to_context(**{f"{mode}_run": child})
 
     def gather_results(self):
         """Forward band / DOS outputs and merge ``output_parameters``."""
@@ -298,6 +184,8 @@ class FleurBandAndDosWorkChain(WorkChain):
         try:
             band_bands = band_run.outputs.output_banddos_wc_bands
             dos_dos = dos_run.outputs.output_banddos_wc_dos
+            band_para = band_run.outputs.output_banddos_wc_para
+            dos_para = dos_run.outputs.output_banddos_wc_para
         except AttributeError as exc:
             self.report(
                 f"missing expected outputs from children: {exc}; "
@@ -312,8 +200,8 @@ class FleurBandAndDosWorkChain(WorkChain):
         self.out(
             "output_parameters",
             _combine_outputs(
-                band_para_node=band_run.outputs.output_banddos_wc_para,
-                dos_para_node=dos_run.outputs.output_banddos_wc_para,
+                band_para_node=band_para,
+                dos_para_node=dos_para,
                 band_run_pk=band_run.pk,
                 dos_run_pk=dos_run.pk,
                 band_run_uuid=str(band_run.uuid),
@@ -355,16 +243,11 @@ def _combine_outputs(
         reference of choice.
         """
         for key in ("fermi_energy_scf", "fermi_energy_band"):
-            if key not in para:
+            if para.get(key) is None:
                 continue
             units = str(para.get("fermi_energy_units", "Htr")).strip().lower()
             value = float(para[key])
-            if units in ("ha", "hartree", "htr"):
-                return value * HA_TO_EV
-            if units == "ev":
-                return value
-            # Unknown unit — assume Hartree.
-            return value * HA_TO_EV
+            return value if units == "ev" else value * HA_TO_EV
         return None
 
     combined = {

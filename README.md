@@ -211,3 +211,19 @@ ABACUS uses a geometric volume grid and QE a linear lattice grid. Both
 scale the cell and positions together, preserving fractional coordinates.
 Check earlier multi-site scans for fixed Cartesian positions before reuse.
 FLEUR continues to use the independent `fleur.eos` plugin.
+
+## Phonons and electronic spectra
+
+ABACUS, VASP and FLEUR share the finite-displacement sequence in
+`workflows/phonopy/base.py`. Each backend supplies displaced-cell inputs
+and forces in eV/Å. QE retains its native DFPT path. FLEUR band and DOS
+runs use separate children and record their Fermi energies in eV.
+
+Run the focused tests with the backend plugins installed.
+
+```sh
+python -m pytest -q tests/test_phonopy*.py tests/test_banddos*.py tests/workflows/phonopy
+```
+
+For numerical checks against archived forces, see `replay-spectra` in
+the companion aiida-uranium-repro-scripts repository.

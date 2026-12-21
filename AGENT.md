@@ -162,3 +162,9 @@ force_check_passed 是后续静态力模长诊断，不能代替离子收敛状�
 弹性张量拟合共用 `utils.elastic.fit_elastic_data`，保留 fit_data 输入链接及缺失、重试索引。
 ABACUS EOS 按相对体积步长取点，QE 按晶格线性步长取点，扫描和输出平衡结构均保持分数坐标。
 改动后用双原子晶胞验证。FLEUR EOS 继续调用插件。
+
+## 声子和电子能谱回归约定
+
+ABACUS、VASP 和 FLEUR 的有限位移计算共用 `workflows/phonopy/base.py`。
+各后端仅处理位移结构输入与受力提取，保持原子顺序和 eV/Å 单位。QE 走独立 DFPT 路径。
+FLEUR banddos 的两个子任务共用原胞约定。验证时分别检查两个分支及费米能单位。

@@ -18,9 +18,10 @@ violated, so they are pinned by tests rather than only by comments:
 
 from __future__ import annotations
 
+import pytest
 import yaml
 
-from aiida_uranium_workflow.utils.common import PARAMETERS_DIR
+from aiida_uranium_workflow.utils.common import PARAMETERS_DIR, resolve_data_root
 
 SCF_YML = PARAMETERS_DIR / "abacus" / "scf.yml"
 SUPERCELL_YML = PARAMETERS_DIR / "supercell.yml"
@@ -53,25 +54,31 @@ def _kpoints(preset: str) -> list:
     return data[preset]["kpoints_mesh"]
 
 
-def test_pexsi_preset_exists_and_is_gamma_only_lcao() -> None:
-    inp = _input("lcao_1q_pexsi")
+@pytest.fixture(params=["lcao_1q_pexsi_chg", "lcao_1q_pexsi_mu"])
+def cold_preset(request):
+    """The packaged cold-start variants share the 60-pole configuration."""
+    return request.param
+
+
+def test_pexsi_preset_exists_and_is_gamma_only_lcao(cold_preset) -> None:
+    inp = _input(cold_preset)
     assert inp["ks_solver"] == "pexsi"
     assert inp["basis_type"] == "lcao"
     assert inp["gamma_only"] == 1
-    assert _kpoints("lcao_1q_pexsi") == [1, 1, 1]
+    assert _kpoints(cold_preset) == [1, 1, 1]
 
 
-def test_pexsi_temperature_matches_smearing() -> None:
+def test_pexsi_temperature_matches_smearing(cold_preset) -> None:
     """PEXSI integrates a Fermi–Dirac occupation at ``pexsi_temp``; the
     ABACUS-side smearing must use the same scheme and the same width
     (both in Ry) or the density is built with a different occupation."""
-    inp = _input("lcao_1q_pexsi")
+    inp = _input(cold_preset)
     assert inp["smearing_method"] == "fd"
     assert inp["pexsi_temp"] == inp["smearing_sigma"]
 
 
-def test_pexsi_pole_count_is_safe_and_rank_compatible() -> None:
-    inp = _input("lcao_1q_pexsi")
+def test_pexsi_pole_count_is_safe_and_rank_compatible(cold_preset) -> None:
+    inp = _input(cold_preset)
     # npole 150 at σ = 0.1 eV aborts with "getPole error." on 3.9.0.25.
     assert 40 <= inp["pexsi_npole"] <= 100
     assert inp["pexsi_nproc_pole"] >= 1
@@ -90,7 +97,23 @@ def test_genelpa_reference_is_matched_except_for_the_solver() -> None:
     insensitive to it — measured 0.022 meV/atom between β 0.2 and β 0.5
     on the 16-atom cell.
     """
-    pexsi, ref = _input("lcao_1q_pexsi"), _input("lcao_1q_fdref")
+    root = resolve_data_root()
+    path = root.parameters_dir / "abacus" / "scf.yml"
+    table = yaml.safe_load(path.read_text())
+    if "lcao_1q_pexsi" not in table:
+        if root.source == "package-default":
+            pytest.skip("Historical matched PEXSI pair requires AIIDA_URANIUM_DATA")
+        pytest.fail(f"Missing lcao_1q_pexsi in {path}")
+    baseline, reference = table["lcao_1q_pexsi"], table["lcao_1q_fdref"]
+    pexsi, ref = [
+        entry["abacus"]["parameters"]["input"] for entry in (baseline, reference)
+    ]
+    assert pexsi["ks_solver"] == "pexsi"
+    assert pexsi["basis_type"] == "lcao" and pexsi["gamma_only"] == 1
+    assert pexsi["smearing_method"] == "fd"
+    assert pexsi["pexsi_temp"] == pexsi["smearing_sigma"]
+    assert 40 <= pexsi["pexsi_npole"] <= 100
+    assert pexsi["pexsi_nproc_pole"] > 0 and MPI_RANKS % pexsi["pexsi_nproc_pole"] == 0
     assert ref["ks_solver"] == "genelpa"
     assert pexsi["mixing_beta"] == 0.2, "PEXSI limit-cycles at 0.5"
     assert ref["mixing_beta"] == 0.5, "genelpa's validated reference value"
@@ -98,7 +121,7 @@ def test_genelpa_reference_is_matched_except_for_the_solver() -> None:
     ignored = set(PEXSI_ONLY_KEYS) | {"ks_solver", "mixing_beta"}
     stripped = {k: v for k, v in pexsi.items() if k not in ignored}
     assert stripped == {k: v for k, v in ref.items() if k not in ignored}
-    assert _kpoints("lcao_1q_fdref") == _kpoints("lcao_1q_pexsi") == [1, 1, 1]
+    assert reference["kpoints_mesh"] == baseline["kpoints_mesh"] == [1, 1, 1]
 
 
 def test_pecsi_scan_protocol_is_identical_across_cells() -> None:

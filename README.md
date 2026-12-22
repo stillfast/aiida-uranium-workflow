@@ -175,6 +175,18 @@ pip install -e '.[dev]'
 pytest tests/            # 400+ tests, pure-function tests need no AiiDA profile
 ```
 
+Install the local aiida-abacus wheel before development setup if it is
+unavailable from your package index. The paired repro-scripts repository
+lists tested plugin versions in `requirements-replay.txt`.
+
+The packaged base example uses ABACUS `lcao` and VASP `sr` SCF presets.
+Loader tests use temporary tables for legacy layouts. The PEXSI tests
+check the packaged `lcao_1q_pexsi_chg` and `lcao_1q_pexsi_mu` presets.
+To also compare the historical `lcao_1q_pexsi` and `lcao_1q_fdref` pair,
+set `AIIDA_URANIUM_DATA` to a data root containing both presets and run
+`pytest tests/test_pexsi_presets.py -rs`. The bundled data lacks the
+original PEXSI preset, so this comparison skips by default.
+
 See `AGENT.md` for repository conventions (naming, entry points, parameters,
 testing, how to add a method) and `docs/` for the design notes.
 

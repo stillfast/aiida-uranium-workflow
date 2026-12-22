@@ -28,11 +28,12 @@ dependencies = [
   "aiida-vasp>=5.0",
   "aiida-fleur>=2.0",      # PyPI latest is 2.0.0 (>=3.0 does not exist)
   "aiida-phonopy>=1.0",
+  "aiida-quantumespresso>=5.1,<6",
   "ase>=3.22",
   "pyyaml>=6.0",
   "pyxtal>=1.0",
   "pymatgen>=2023.0",
-  "seekpath>=2.0",
+  "seekpath>=1.9.3,<3",
 ]
 
 [project.optional-dependencies]

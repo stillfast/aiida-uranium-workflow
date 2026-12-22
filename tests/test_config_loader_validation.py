@@ -66,6 +66,9 @@ def _minimal_input(**overrides: Any) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+pytestmark = pytest.mark.usefixtures("loader_environment")
+
+
 class TestValidateStatic:
     """``static.structure`` accepts a string or a list of strings."""
 

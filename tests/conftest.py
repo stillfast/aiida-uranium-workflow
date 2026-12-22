@@ -204,14 +204,14 @@ def convergence_input_json(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(scope="session")
-def config_loader(convergence_input_json: Path) -> ConfigLoader:
+def config_loader(convergence_input_json: Path, loader_root: Path) -> ConfigLoader:
     """A ready-to-use :class:`ConfigLoader` pointed at ``convergence.yml``.
 
     The loader is constructed but not yet ``load_all``'d so individual
     tests can call whichever accessor they need.  ``input_params`` is
     already populated by ``__init__``.
     """
-    return ConfigLoader(convergence_input_json)
+    return ConfigLoader(convergence_input_json, data_root=loader_root)
 
 
 @pytest.fixture(scope="session")
@@ -264,3 +264,46 @@ __all__ = [
     "loaded_bundle",
     "expected_convergence_yaml",
 ]
+
+
+@pytest.fixture(scope="session")
+def loader_root(tmp_path_factory):
+    """Exercise legacy category names without depending on a user's preset tree."""
+    from shutil import copytree
+    from aiida_uranium_workflow.utils.common import PARAMETERS_DIR
+
+    root = tmp_path_factory.mktemp("loader")
+    params = root / "parameters"
+    copytree(PARAMETERS_DIR, params)
+    copytree(PARAMETERS_DIR.parent / "static", root / "static")
+    abacus = {"parameters": {"input": {"basis_type": "lcao", "ecutwfc": 100}}}
+    table = {
+        name: dict(abacus=abacus, pseudo_family=family, kpoints_distance=0.1)
+        for name, family in (("test", "sg15_sz"), ("test_soc", "sg15_sz_soc"))
+    }
+    mag = {
+        name: dict(abacus=abacus, pseudo_family=family, kpoints_mesh=[2, 2, 2])
+        for name, family in (
+            ("qe_pw_pz", "qeU-pz"),
+            ("qe_pw_pbe", "qeU-pbe"),
+            ("lcao", "sg15_sz"),
+        )
+    }
+    vasp = {
+        "test": {
+            "vasp": {"parameters": {"incar": {"encut": 300}}},
+            "potential_family": "PBE",
+        }
+    }
+    for file, values in (
+        ("abacus/abacus", table),
+        ("abacus/magmom", mag),
+        ("vasp/vasp", vasp),
+    ):
+        (params / f"{file}.yml").write_text(json.dumps(values))
+    return root
+
+
+@pytest.fixture
+def loader_environment(monkeypatch, loader_root):
+    monkeypatch.setenv("AIIDA_URANIUM_DATA", str(loader_root))

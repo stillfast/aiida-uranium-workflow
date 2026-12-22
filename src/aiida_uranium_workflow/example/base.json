@@ -1,8 +1,8 @@
 {
     "workflow": "base",
     "parameters": {
-        "abacus": {"abacus":"test"},
-        "vasp": {"vasp":"test"}
+        "abacus": {"scf": "lcao"},
+        "vasp": {"scf": "sr"}
     },
     "static": {
         "structure": "bcc-uranium",

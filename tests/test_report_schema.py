@@ -153,13 +153,16 @@ class TestMagmomReportContract:
     def test_schema_path_renders_without_warning(self):
         from aiida_uranium_workflow.utils.report.magmom import generate_report
 
-        with pytest.warns(None) as caught:
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             report = generate_report(
                 _abacus_gather_output(), pk=1, workflow_type="abacus"
             )
         # No legacy warning: schema path was taken.
         assert not any(
-            "legacy" in str(w.message).lower() for w in caught.list
+            "legacy" in str(w.message).lower() for w in caught
         )
         assert "## Magnetism Matrix" in report
         # The three legacy per-child sections are folded into Overview;

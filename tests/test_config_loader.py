@@ -19,6 +19,9 @@ import pytest
 # ---------------------------------------------------------------------------
 
 
+pytestmark = pytest.mark.usefixtures("loader_environment")
+
+
 class TestBaseConfigLoader:
     def test_exact_example_base_json_loads_without_protocol(self) -> None:
         example = (
@@ -28,7 +31,7 @@ class TestBaseConfigLoader:
             / "example"
             / "base.json"
         )
-        bundle = ConfigLoader(example).load_all()
+        bundle = ConfigLoader(example, data_root=example.parents[1]).load_all()
 
         assert bundle.input_params["workflow"] == "base"
         assert bundle.protocol == {}
@@ -320,10 +323,10 @@ class TestBackendYAMLDirectoryLayout:
         from aiida_uranium_workflow.utils.common import PARAMETERS_DIR
 
         for backend in ("abacus", "vasp"):
-            yaml_path = PARAMETERS_DIR / backend / f"{backend}.yml"
+            yaml_path = PARAMETERS_DIR / backend / "scf.yml"
             assert yaml_path.is_file(), (
                 f"Expected backend preset file at {yaml_path}. "
-                "The new schema requires parameters/<backend>/<backend>.yml."
+                "The packaged SCF presets belong under parameters/<backend>/."
             )
 
     def test_protocol_yamls_stay_at_parameters_root(self) -> None:

@@ -222,6 +222,7 @@ def _write_input(tmp_path: Path, *, structure, **kwargs) -> Path:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("loader_environment")
 class TestStaticStructureValidation:
     """``ConfigLoader._validate`` rejects malformed ``static.structure``."""
 

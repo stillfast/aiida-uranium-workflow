@@ -174,3 +174,9 @@ FLEUR banddos 的两个子任务共用原胞约定。验证时分别检查两个
 `input_builders/base_workchain.py` 统一处理 ABACUS 的 kpoints_distance 和 VASP 的 kpoints_spacing。
 协议只给 kpoints_mesh 时保留显式网格。两者同时出现时沿用间距优先规则。
 弛豫仍由各插件工作链执行。改动后运行 tests/test_scf_sampling.py 及各后端弛豫测试。
+
+## 参数扫描
+
+收敛性、展宽和初始磁矩扫描使用 workflows/scan.py 收集子任务。
+保留各后端参数顺序、能量单位和报告字段。缺失与失败子任务都应触发 ERROR_CHILD，
+未提交的磁矩配置不能挤占后续记录的标签。兼容旧磁矩输出时保留后端读取函数。

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..scan import gather_scan
+from .common import magnetic_report
 from aiida import orm
 from aiida.engine import calcfunction, WorkChain
 from aiida.plugins import WorkflowFactory
@@ -123,79 +125,26 @@ class VaspMagmomWorkChain(WorkChain):
             try:
                 running = self.submit(ChildWorkChain, **child_inputs)
             except Exception as exc:
-                self.report(
-                    f"submission failed for magmom={mag_value}: {exc}"
-                )
+                self.report(f"submission failed for magmom={mag_value}: {exc}")
                 raise
 
-            self.report(
-                f"submitted child pk={running.pk} for magmom={mag_value}"
-            )
+            self.report(f"submitted child pk={running.pk} for magmom={mag_value}")
             self.to_context(**{label: running})
 
     def gather_results(self):
-        _, magmom_entries = self._magmom_entries()
-
-        all_finished_ok = True
-        child_pks = []
-
-        for idx, mag_value in enumerate(magmom_entries):
-            label = format_magmom_label(mag_value, index=idx)
-            child = getattr(self.ctx, label, None)
-
-            if child is None:
-                all_finished_ok = False
-                continue
-
-            if not child.is_finished_ok:
-                all_finished_ok = False
-
-            child_pks.append(child.pk)
-
-        results_node = parse_and_gather_magmom_results(
-            child_pks=orm.List(child_pks),
+        _, entries = self._magmom_entries()
+        labels = (
+            format_magmom_label(value, index=i) for i, value in enumerate(entries)
         )
-
-        self.out("output_parameters", results_node)
-
-        if not all_finished_ok:
-            return self.exit_codes.ERROR_CHILD
+        return gather_scan(self, labels, parse_and_gather_magmom_results)
 
 
 @calcfunction
 def parse_and_gather_magmom_results(child_pks):
-    """Gather magmom child results into the report-side schema.
-
-    Each child is parsed by :class:`VaspChildParser` into a
-    :class:`ChildRecord` (pk / exit status / energy eV / time / scf
-    steps / atoms + ``magnetization`` / ``site_magnetization`` under
-    ``data``), stored under the ``gather_schema`` layout defined in
-    :mod:`utils.report.schema`.
-
-    If the new-schema path fails, falls back to the legacy pk-keyed
-    layout and logs a warning.
-    """
-    import logging
-
-    from aiida.orm import load_node
-
+    """Parse magnetic moments and child energies (eV) in sweep order."""
     from aiida_uranium_workflow.utils.parsers.child import VaspChildParser
-    from aiida_uranium_workflow.utils.report.schema import GatherResult
 
-    logger = logging.getLogger(__name__)
-    pks = child_pks.get_list()
-    try:
-        children = [VaspChildParser().parse(load_node(pk)) for pk in pks]
-        return orm.Dict(
-            GatherResult(backend="vasp", children=children).to_dict()
-        )
-    except Exception as exc:  # noqa: BLE001 — fall back to legacy layout
-        logger.warning(
-            "magmom gather (vasp): new-schema parse failed (%s); "
-            "falling back to legacy layout",
-            exc,
-        )
-        return _gather_magmom_legacy(child_pks)
+    return magnetic_report(child_pks, "vasp", VaspChildParser(), _gather_magmom_legacy)
 
 
 def _gather_magmom_legacy(child_pks) -> orm.Dict:
@@ -216,11 +165,7 @@ def _gather_magmom_legacy(child_pks) -> orm.Dict:
         # Capture exit status for every submitted child, even those
         # that did not finish OK. ``exit_status`` is ``None`` for
         # unfinished processes; we render that as ``-1``.
-        status[pk] = (
-            int(child.exit_status)
-            if child.exit_status is not None
-            else -1
-        )
+        status[pk] = int(child.exit_status) if child.exit_status is not None else -1
 
         if not child.is_finished_ok:
             continue

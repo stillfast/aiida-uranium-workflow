@@ -235,3 +235,16 @@ Direct SCF and relaxation adapters share k-point construction in
 VASP uses `kpoints_spacing`. A preset specifying only `kpoints_mesh`
 keeps that mesh fixed as the cell changes. Explicit spacing takes precedence
 when a preset supplies both. Plugin relaxation entry points are unchanged.
+
+## Parameter scans
+
+Convergence, smearing and initial magnetic moment scans share ordered
+child collection in `workflows/scan.py`. ABACUS loops over cutoff first,
+VASP over k-point spacing or mesh first. Spacing and explicit mesh inputs
+are mutually exclusive on each child. Missing jobs return ERROR_CHILD
+without shifting magnetic configuration labels. A failed energy parse
+cannot supply an atom count for another point's entropy.
+
+```sh
+python -m pytest -q tests/workflows/{convergence,smear,magmom,test_scan.py}
+```

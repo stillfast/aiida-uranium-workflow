@@ -17,6 +17,8 @@ Exit codes
 
 from __future__ import annotations
 
+from ..scan import gather_scan
+from .common import magnetic_report
 from aiida import orm
 from aiida.engine import calcfunction, WorkChain
 from aiida.plugins import WorkflowFactory
@@ -82,9 +84,7 @@ class QeMagmomWorkChain(WorkChain):
             # reserved per-species angle keys (angle1/angle2, degrees)
             # are forwarded for the SOC direction.
             reserved = {"angle1", "angle2"}
-            magnitudes = {
-                k: v for k, v in dict(mag_value).items() if k not in reserved
-            }
+            magnitudes = {k: v for k, v in dict(mag_value).items() if k not in reserved}
             system["starting_magnetization"] = magnitudes
             is_soc = bool(system.get("lspinorb")) or bool(system.get("noncolin"))
             if is_soc:
@@ -103,69 +103,23 @@ class QeMagmomWorkChain(WorkChain):
                 "metadata": {"label": label},
             }
             running = self.submit(ChildWorkChain, **child_inputs)
-            self.report(
-                f"submitted child pk={running.pk} for magmom={mag_value}"
-            )
+            self.report(f"submitted child pk={running.pk} for magmom={mag_value}")
             self.to_context(**{label: running})
 
     def gather_results(self):
-        """Parse the QE magnetism outputs of each child and package them."""
-        labels = [
-            format_magmom_label(v, index=idx)
-            for idx, v in enumerate(self.inputs.magmom_list.get_list())
-        ]
-        all_finished_ok = all(
-            (getattr(self.ctx, label, None) is not None)
-            and getattr(self.ctx, label).is_finished_ok
-            for label in labels
+        entries = self.inputs.magmom_list.get_list()
+        labels = (
+            format_magmom_label(value, index=i) for i, value in enumerate(entries)
         )
-
-        results_node = parse_and_gather_qe_magmom_results(
-            child_pks=orm.List(list=[
-                getattr(self.ctx, label).pk
-                for label in labels
-                if getattr(self.ctx, label, None) is not None
-            ]),
-        )
-        self.out("output_parameters", results_node)
-
-        if not all_finished_ok:
-            return self.exit_codes.ERROR_CHILD
+        return gather_scan(self, labels, parse_and_gather_qe_magmom_results)
 
 
 @calcfunction
 def parse_and_gather_qe_magmom_results(child_pks):
-    """Gather QE magmom child results into the report-side schema.
-
-    Each child is parsed by :class:`QePwChildParser` into a
-    :class:`ChildRecord` (pk / exit status / energy eV / time / atoms +
-    per-species moments under ``data``), stored under the
-    ``gather_schema`` layout defined in :mod:`utils.report.schema`.
-
-    If the new-schema path fails, falls back to the legacy pk-keyed
-    layout and logs a warning.
-    """
-    import logging
-
-    from aiida.orm import load_node
-
+    """Parse magnetic moments and child energies (eV) in sweep order."""
     from aiida_uranium_workflow.utils.parsers.child import QePwChildParser
-    from aiida_uranium_workflow.utils.report.schema import GatherResult
 
-    logger = logging.getLogger(__name__)
-    pks = child_pks.get_list()
-    try:
-        children = [QePwChildParser().parse(load_node(pk)) for pk in pks]
-        return orm.Dict(
-            GatherResult(backend="qe", children=children).to_dict()
-        )
-    except Exception as exc:  # noqa: BLE001 — fall back to legacy layout
-        logger.warning(
-            "magmom gather (qe): new-schema parse failed (%s); "
-            "falling back to legacy layout",
-            exc,
-        )
-        return _gather_qe_magmom_legacy(child_pks)
+    return magnetic_report(child_pks, "qe", QePwChildParser(), _gather_qe_magmom_legacy)
 
 
 def _gather_qe_magmom_legacy(child_pks) -> orm.Dict:
@@ -181,11 +135,7 @@ def _gather_qe_magmom_legacy(child_pks) -> orm.Dict:
 
     for pk in child_pks.get_list():
         child = load_node(pk)
-        status[pk] = (
-            int(child.exit_status)
-            if child.exit_status is not None
-            else -1
-        )
+        status[pk] = int(child.exit_status) if child.exit_status is not None else -1
         if not child.is_finished_ok:
             continue
 
@@ -204,11 +154,13 @@ def _gather_qe_magmom_legacy(child_pks) -> orm.Dict:
         except (TypeError, ValueError):
             pass
 
-    return orm.Dict(dict={
-        "magnetization": magnetization,
-        "absolute_magnetization": absolute_magnetization,
-        "atomic_magnetic_moments": atomic_moments,
-        "final_energy": final_energy,
-        "wall_time_seconds": wall_time_seconds,
-        "status": status,
-    })
+    return orm.Dict(
+        dict={
+            "magnetization": magnetization,
+            "absolute_magnetization": absolute_magnetization,
+            "atomic_magnetic_moments": atomic_moments,
+            "final_energy": final_energy,
+            "wall_time_seconds": wall_time_seconds,
+            "status": status,
+        }
+    )

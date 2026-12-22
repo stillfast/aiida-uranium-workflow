@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from ..scan import convergence_report, gather_scan, convergence_grid
 from aiida import orm
+from aiida_uranium_workflow.input_builders.base_workchain import sampling_inputs
 from aiida.engine import calcfunction, WorkChain
 from aiida.plugins import WorkflowFactory
-from itertools import product
 from aiida_uranium_workflow.utils.labels import format_abacus_convergence_label
 
 ChildWorkChain = WorkflowFactory("abacus.base")
@@ -77,24 +78,8 @@ class AbacusConvergenceWorkChain(WorkChain):
 
         Only one of the two inputs should be provided.
         """
-        ecutwfc_list = self.inputs.ecutwfc_list.get_list()
-
-        kpoints_distance_list = getattr(self.inputs, "kpoints_distance_list", None)
-        kpoints_list = getattr(self.inputs, "kpoints_list", None)
-
-        use_kpoints_distance = kpoints_distance_list is not None
-        use_kpoints_mesh = kpoints_list is not None
-
-        if use_kpoints_distance:
-            kpoints_values = kpoints_distance_list.get_list()
-        elif use_kpoints_mesh:
-            kpoints_values = kpoints_list.get_list()
-        else:
-            raise ValueError(
-                "Either kpoints_distance_list or kpoints_list must be provided"
-            )
-
-        planned = list(product(ecutwfc_list, kpoints_values))
+        mode, planned = convergence_grid(self.inputs, "abacus")
+        self.ctx.convergence_mode = mode
         self.ctx.convergence_pairs = planned
 
         for ecutwfc, kpoints_val in planned:
@@ -107,10 +92,7 @@ class AbacusConvergenceWorkChain(WorkChain):
                 )
                 continue
 
-            if use_kpoints_distance:
-                label = format_abacus_convergence_label(ecutwfc, kpoints_val)
-            else:
-                label = format_abacus_convergence_label(ecutwfc, kpoints_val)
+            label = format_abacus_convergence_label(ecutwfc, kpoints_val)
 
             param_dict = abacus_block.parameters.get_dict()
             param_dict.setdefault("input", {})["ecutwfc"] = ecutwfc
@@ -124,15 +106,9 @@ class AbacusConvergenceWorkChain(WorkChain):
                 "pseudo_family": self.inputs.pseudo_family,
             }
 
-            if use_kpoints_distance:
-                child_inputs["kpoints_distance"] = kpoints_val
-            else:
-                from aiida.plugins import DataFactory
-
-                KpointsData = DataFactory("core.array.kpoints")
-                kpoints_mesh = KpointsData()
-                kpoints_mesh.set_kpoints_mesh(list(kpoints_val))
-                child_inputs["kpoints"] = kpoints_mesh
+            child_inputs.update(
+                sampling_inputs({f"kpoints_{mode}": kpoints_val}, "kpoints_distance")
+            )
 
             try:
                 running = self.submit(ChildWorkChain, **child_inputs)
@@ -148,118 +124,18 @@ class AbacusConvergenceWorkChain(WorkChain):
             self.to_context(**{label: running})
 
     def gather_results(self):
-        ecutwfc_list = self.inputs.ecutwfc_list.get_list()
-
-        kpoints_distance_list = getattr(self.inputs, "kpoints_distance_list", None)
-        if kpoints_distance_list is not None:
-            kpoints_values = kpoints_distance_list.get_list()
-            use_kpoints_distance = True
-        else:
-            kpoints_values = self.inputs.kpoints_list.get_list()
-            use_kpoints_distance = False
-
-        all_finished_ok = True
-        child_pks = []
-
-        for ecutwfc, kpoints_val in product(ecutwfc_list, kpoints_values):
-            if use_kpoints_distance:
-                label = format_abacus_convergence_label(ecutwfc, kpoints_val)
-            else:
-                label = format_abacus_convergence_label(ecutwfc, kpoints_val)
-            child = getattr(self.ctx, label, None)
-
-            if child is None:
-                all_finished_ok = False
-                continue
-
-            if not child.is_finished_ok:
-                all_finished_ok = False
-
-            child_pks.append(child.pk)
-
-        results_node = parse_and_gather_convergence_results(
-            child_pks=orm.List(child_pks),
-            kpoints_mode=orm.Str("distance" if use_kpoints_distance else "mesh"),
+        mode, pairs = convergence_grid(self.inputs, "abacus")
+        labels = (format_abacus_convergence_label(*pair) for pair in pairs)
+        return gather_scan(
+            self,
+            labels,
+            parse_and_gather_convergence_results,
+            kpoints_mode=orm.Str(mode),
         )
-
-        self.out("output_parameters", results_node)
-
-        if not all_finished_ok:
-            return self.exit_codes.ERROR_CHILD
 
 
 @calcfunction
 def parse_and_gather_convergence_results(child_pks, kpoints_mode=None):
-    """通过 calcfunction 将原始文件解析过程记录在 Provenance Graph 中。"""
-    from aiida.orm import load_node
-
-    from aiida_uranium_workflow.utils.parsers import fetch_summary
-
-    total_energy = {}
-    num_atoms = {}
-    total_energy_per_atom = {}
-    wall_time_seconds = {}
-    scf_steps = {}
-    status = {}
-
-    for pk in child_pks.get_list():
-        child = load_node(pk)
-        if not child.is_finished_ok:
-            # Even failed children get a status row in the report.
-            param_dict = child.inputs.abacus.parameters.get_dict()
-            input_block = param_dict.get("input", {})
-            ecutwfc = input_block.get("ecutwfc")
-            if hasattr(child.inputs, "kpoints_distance"):
-                kpoints_val = child.inputs.kpoints_distance.value
-                label = format_abacus_convergence_label(ecutwfc, kpoints_val)
-            elif hasattr(child.inputs, "kpoints"):
-                kpoints_mesh = child.inputs.kpoints.get_kpoints_mesh()[0]
-                label = format_abacus_convergence_label(ecutwfc, kpoints_mesh)
-            else:
-                continue
-            status[label] = (
-                int(child.exit_status)
-                if child.exit_status is not None
-                else -1
-            )
-            continue
-        param_dict = child.inputs.abacus.parameters.get_dict()
-        input_block = param_dict.get("input", {})
-        ecutwfc = input_block.get("ecutwfc")
-
-        if hasattr(child.inputs, "kpoints_distance"):
-            kpoints_val = child.inputs.kpoints_distance.value
-            label = format_abacus_convergence_label(ecutwfc, kpoints_val)
-        elif hasattr(child.inputs, "kpoints"):
-            kpoints_mesh = child.inputs.kpoints.get_kpoints_mesh()[0]
-            label = format_abacus_convergence_label(ecutwfc, kpoints_mesh)
-        else:
-            continue
-
-        # Unified parser: energy / wall-time / natoms in one call.
-        summary = fetch_summary(child, "abacus")
-        energy = summary["energy_ev"]
-        wall_time = summary["time_s"]
-        n_atoms = summary["natoms"]
-        total_energy[label] = energy
-        wall_time_seconds[label] = wall_time
-        scf_steps[label] = summary["scf_steps"]
-        if n_atoms:
-            num_atoms[label] = n_atoms
-        if energy is not None and n_atoms:
-            total_energy_per_atom[label] = energy / n_atoms
-        status[label] = (
-            int(child.exit_status)
-            if child.exit_status is not None
-            else -1
-        )
-    result = {
-        "total_energy": total_energy,
-        "num_atoms": num_atoms,
-        "total_energy_per_atom": total_energy_per_atom,
-        "wall_time_seconds": wall_time_seconds,
-        "status": status,
-    }
-    if kpoints_mode is not None:
-        result["kpoints_mode"] = str(kpoints_mode)
-    return orm.Dict(result)
+    """Package the abacus convergence rows in the existing AiiDA output schema."""
+    children = (orm.load_node(pk) for pk in child_pks.get_list())
+    return orm.Dict(dict=convergence_report(children, "abacus", kpoints_mode))

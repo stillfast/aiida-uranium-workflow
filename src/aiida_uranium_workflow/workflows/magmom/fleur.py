@@ -36,6 +36,8 @@ Layout::
 
 from __future__ import annotations
 
+from ..scan import gather_scan
+from .common import magnetic_report
 from aiida import orm
 from aiida.engine import calcfunction, WorkChain
 from aiida.plugins import WorkflowFactory
@@ -106,20 +108,23 @@ class FleurMagmomWorkChain(WorkChain):
             "fleur": self.inputs.fleur,
             "structure": self.inputs.structure,
         }
-        for port in ("inpgen", "options", "options_inpgen", "settings", "settings_inpgen"):
+        for port in (
+            "inpgen",
+            "options",
+            "options_inpgen",
+            "settings",
+            "settings_inpgen",
+        ):
             if port in self.inputs:
                 base_child_inputs[port] = self.inputs[port]
 
         for idx, entry in enumerate(magmom_list):
             if not isinstance(entry, dict):
-                self.report(
-                    f"magmom_list entry #{idx} is not a dict: {entry!r}"
-                )
+                self.report(f"magmom_list entry #{idx} is not a dict: {entry!r}")
                 return self.exit_codes.ERROR_PARSER
 
             tag = str(entry.get("label") or f"case{idx}")
-            safe_tag = _tag_to_label(tag)
-            label = f"magmom_{idx:03d}_{safe_tag}"
+            label = _config_label(idx, entry)
 
             wf = dict(base_wf)
             calc = dict(base_calc)
@@ -156,78 +161,25 @@ class FleurMagmomWorkChain(WorkChain):
             self.to_context(**{label: running})
 
     def gather_results(self):
-        magmom_list = self.inputs.magmom_list.get_list()
-
-        all_finished_ok = True
-        child_pks = []
-
-        for idx, entry in enumerate(magmom_list):
-            tag = str(entry.get("label") or f"case{idx}")
-            safe_tag = _tag_to_label(tag)
-            label = f"magmom_{idx:03d}_{safe_tag}"
-            child = getattr(self.ctx, label, None)
-
-            if child is None:
-                all_finished_ok = False
-                continue
-
-            if not child.is_finished_ok:
-                all_finished_ok = False
-
-            child_pks.append(child.pk)
-
-        results_node = parse_and_gather_magmom_results(
-            child_pks=orm.List(child_pks),
-            magmom_configs=orm.List(list=magmom_list),
+        entries = self.inputs.magmom_list.get_list()
+        entries = [
+            dict(row, label=row.get("label") or f"case{i}")
+            for i, row in enumerate(entries)
+        ]
+        labels = (_config_label(idx, entry) for idx, entry in enumerate(entries))
+        return gather_scan(
+            self, labels, parse_and_gather_magmom_results, configs=entries
         )
-
-        self.out("output_parameters", results_node)
-
-        if not all_finished_ok:
-            return self.exit_codes.ERROR_CHILD
 
 
 @calcfunction
 def parse_and_gather_magmom_results(child_pks, magmom_configs):
-    """Gather FLEUR magmom child results into the report-side schema.
-
-    Each child is parsed by :class:`FleurScfChildParser` into a
-    :class:`ChildRecord` (energy eV / time / status + per-atom
-    ``magnetization`` / ``total_energy_hartree`` under ``data``). The
-    workflow-level config label (e.g. ``"FM"``) is not a child quantity
-    — it is attached per record from ``magmom_configs``.
-
-    If the new-schema path fails, falls back to the legacy pk-keyed
-    layout and logs a warning.
-    """
-    import logging
-
-    from aiida.orm import load_node
-
+    """Parse magnetic moments and child energies (eV) in sweep order."""
     from aiida_uranium_workflow.utils.parsers.child import FleurScfChildParser
-    from aiida_uranium_workflow.utils.report.schema import GatherResult
 
-    logger = logging.getLogger(__name__)
-    pks = child_pks.get_list()
-    configs = magmom_configs.get_list()
-    try:
-        children = []
-        for idx, pk in enumerate(pks):
-            record = FleurScfChildParser().parse(load_node(pk))
-            record.data["config_labels"] = str(
-                configs[idx].get("label") if idx < len(configs) else f"case{idx}"
-            )
-            children.append(record)
-        return orm.Dict(
-            GatherResult(backend="fleur", children=children).to_dict()
-        )
-    except Exception as exc:  # noqa: BLE001 — fall back to legacy layout
-        logger.warning(
-            "magmom gather (fleur): new-schema parse failed (%s); "
-            "falling back to legacy layout",
-            exc,
-        )
-        return _gather_magmom_legacy(child_pks, magmom_configs)
+    return magnetic_report(
+        child_pks, "fleur", FleurScfChildParser(), _gather_magmom_legacy, magmom_configs
+    )
 
 
 def _gather_magmom_legacy(child_pks, magmom_configs) -> orm.Dict:
@@ -243,11 +195,7 @@ def _gather_magmom_legacy(child_pks, magmom_configs) -> orm.Dict:
 
     for idx, pk in enumerate(child_pks.get_list()):
         child = load_node(pk)
-        status[pk] = (
-            int(child.exit_status)
-            if child.exit_status is not None
-            else -1
-        )
+        status[pk] = int(child.exit_status) if child.exit_status is not None else -1
         configs = magmom_configs.get_list()
         config_labels[pk] = str(
             configs[idx].get("label") if idx < len(configs) else f"case{idx}"
@@ -290,3 +238,8 @@ def _gather_magmom_legacy(child_pks, magmom_configs) -> orm.Dict:
 def _tag_to_label(tag: str) -> str:
     """Render a magmom config tag as a filesystem-friendly label."""
     return str(tag).replace("/", "_").replace(" ", "_")
+
+
+def _config_label(index, entry):
+    tag = str(entry.get("label") or f"case{index}")
+    return f"magmom_{index:03d}_{_tag_to_label(tag)}"

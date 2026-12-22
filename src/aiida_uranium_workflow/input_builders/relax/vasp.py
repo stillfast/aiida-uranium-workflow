@@ -65,6 +65,7 @@ Two VASP-specific points are handled here rather than in the YAML:
 from __future__ import annotations
 
 from ..base import filter_scheduler_options, SoftwareAdapter
+from ..base_workchain import sampling_inputs
 from typing import Any, Dict, Optional
 
 import copy
@@ -406,14 +407,7 @@ class VaspRelaxAdapter(SoftwareAdapter):
         # copy working; the plugin merges its own ``parser_settings`` into it.
         vasp.setdefault("settings", orm.Dict(dict={}))
 
-        if "kpoints_spacing" in entry:
-            vasp["kpoints_spacing"] = orm.Float(float(entry["kpoints_spacing"]))
-        elif "kpoints_mesh" in entry:
-            from aiida.plugins import DataFactory
-
-            kpoints = DataFactory("core.array.kpoints")()
-            kpoints.set_kpoints_mesh(list(entry["kpoints_mesh"]))
-            vasp["kpoints"] = kpoints
+        vasp.update(sampling_inputs(entry, "kpoints_spacing"))
 
         settings = relax_settings_from_protocol(
             self._block(), structure.get_cell_volume()

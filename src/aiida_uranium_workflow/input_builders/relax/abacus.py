@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from ..base import filter_scheduler_options, SoftwareAdapter
 from typing import Any
+from ..base_workchain import abacus_sampling
 
 
 class AbacusRelaxAdapter(SoftwareAdapter):
@@ -39,7 +40,9 @@ class AbacusRelaxAdapter(SoftwareAdapter):
         params["input"]["calculation"] = "cell-relax"
 
         options = filter_scheduler_options(
-            self.metadata.get("options", {}), entry_point=self._workchain_entry_point(), backend=self.name
+            self.metadata.get("options", {}),
+            entry_point=self._workchain_entry_point(),
+            backend=self.name,
         )
 
         base: dict[str, Any] = {
@@ -49,35 +52,20 @@ class AbacusRelaxAdapter(SoftwareAdapter):
                 "metadata": {"options": options} if options else {},
             },
         }
-        if "kpoints_distance" in self.software_params:
-            base["kpoints_distance"] = orm.Float(
-                float(self.software_params["kpoints_distance"])
-            )
-        elif "kpoints_mesh" in self.software_params:
-            from aiida.plugins import DataFactory
-
-            KpointsData = DataFactory("core.array.kpoints")
-            kpoints_mesh = KpointsData()
-            kpoints_mesh.set_kpoints_mesh(list(self.software_params["kpoints_mesh"]))
-            base["kpoints"] = kpoints_mesh
-        if "pseudo_family" in self.software_params:
-            base["pseudo_family"] = orm.Str(str(self.software_params["pseudo_family"]))
-
+        base.update(abacus_sampling(self.software_params))
         inputs: dict[str, Any] = {
             "structure": structure,
             "base": base,
             "relax_settings": orm.Dict(dict=relax_proto),
         }
         # Optional top-level relax controls.
-        for key in ("meta_convergence",):
+        for key, port in (
+            ("meta_convergence", orm.Bool),
+            ("volume_convergence", orm.Float),
+            ("max_meta_convergence_iterations", orm.Int),
+        ):
             if key in relax_proto:
-                inputs[key] = orm.Bool(bool(relax_proto[key]))
-        for key in ("volume_convergence",):
-            if key in relax_proto:
-                inputs[key] = orm.Float(float(relax_proto[key]))
-        for key in ("max_meta_convergence_iterations",):
-            if key in relax_proto:
-                inputs[key] = orm.Int(int(relax_proto[key]))
+                inputs[key] = port(relax_proto[key])
         return inputs
 
     def _prepare_workflow_inputs(self):

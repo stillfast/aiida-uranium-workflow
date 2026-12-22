@@ -227,3 +227,11 @@ python -m pytest -q tests/test_phonopy*.py tests/test_banddos*.py tests/workflow
 
 For numerical checks against archived forces, see `replay-spectra` in
 the companion aiida-uranium-repro-scripts repository.
+
+## SCF and structural relaxation
+
+Direct SCF and relaxation adapters share k-point construction in
+`input_builders/base_workchain.py`. ABACUS uses `kpoints_distance` and
+VASP uses `kpoints_spacing`. A preset specifying only `kpoints_mesh`
+keeps that mesh fixed as the cell changes. Explicit spacing takes precedence
+when a preset supplies both. Plugin relaxation entry points are unchanged.

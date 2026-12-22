@@ -8,6 +8,29 @@ from typing import Any
 from .base import SoftwareAdapter
 
 
+def sampling_inputs(entry: dict, distance_key: str) -> dict:
+    """Select the plugin's spacing port or an explicit unshifted mesh."""
+    from aiida import orm
+
+    if distance_key in entry:
+        return {distance_key: orm.Float(float(entry[distance_key]))}
+    if "kpoints_mesh" in entry:
+        points = orm.KpointsData()
+        points.set_kpoints_mesh([int(n) for n in entry["kpoints_mesh"]])
+        return {"kpoints": points}
+    return {}
+
+
+def abacus_sampling(entry: dict) -> dict:
+    """Shared ABACUS sampling and optional family for base and relax."""
+    from aiida import orm
+
+    inputs = sampling_inputs(entry, "kpoints_distance")
+    if "pseudo_family" in entry:
+        inputs["pseudo_family"] = orm.Str(str(entry["pseudo_family"]))
+    return inputs
+
+
 class AbacusBaseWorkChainAdapter(SoftwareAdapter):
     """Build inputs accepted directly by ``abacus.base``."""
 
@@ -56,16 +79,7 @@ class AbacusBaseWorkChainAdapter(SoftwareAdapter):
             inputs["abacus"]["extra_files_basepath"] = orm.Str(
                 str(entry["extra_files_basepath"])
             )
-        if "kpoints_distance" in entry:
-            inputs["kpoints_distance"] = orm.Float(float(entry["kpoints_distance"]))
-        elif "kpoints_mesh" in entry:
-            from aiida.plugins import DataFactory
-
-            kpoints = DataFactory("core.array.kpoints")()
-            kpoints.set_kpoints_mesh(list(entry["kpoints_mesh"]))
-            inputs["kpoints"] = kpoints
-        if "pseudo_family" in entry:
-            inputs["pseudo_family"] = orm.Str(str(entry["pseudo_family"]))
+        inputs.update(abacus_sampling(entry))
         return inputs
 
 
@@ -90,12 +104,5 @@ class VaspBaseWorkChainAdapter(SoftwareAdapter):
             "potential_mapping": orm.Dict(dict=entry["potential_mapping"]),
             "calc": {"metadata": {}},
         }
-        if "kpoints_spacing" in entry:
-            inputs["kpoints_spacing"] = orm.Float(float(entry["kpoints_spacing"]))
-        elif "kpoints_mesh" in entry:
-            from aiida.plugins import DataFactory
-
-            kpoints = DataFactory("core.array.kpoints")()
-            kpoints.set_kpoints_mesh(list(entry["kpoints_mesh"]))
-            inputs["kpoints"] = kpoints
+        inputs.update(sampling_inputs(entry, "kpoints_spacing"))
         return inputs

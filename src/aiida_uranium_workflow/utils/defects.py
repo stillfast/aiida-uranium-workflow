@@ -433,3 +433,140 @@ def selective_dynamics_flags(structure, center, radius: float):
             [True, True, True] if distance <= radius else [False, False, False]
         )
     return flags
+
+
+def apply_defect_operations(host_structure, operations: List[Dict[str, Any]]):
+    """Apply a list of remove/insert operations to ``host_structure``.
+
+    Every ``site_index`` in a ``remove`` operation refers to the original,
+    unmodified ``host_structure`` (0-based); indices are validated for
+    uniqueness and bounds before any atom is removed, so two removals in
+    arbitrary order cannot shift each other. Inserted atoms take the
+    ``kind_name`` of the host's first site so pseudopotential kinds are
+    preserved. The cell is unchanged.
+
+    Each item is ``{'op': 'remove', 'site_index': int}`` or
+    ``{'op': 'insert', 'fractional': [x, y, z]}`` (fractional in the host
+    cell, wrapped modulo 1).
+    """
+    from aiida import orm
+
+    sites = list(host_structure.sites)
+    n_sites = len(sites)
+    if not sites:
+        raise ValueError("host_structure has no sites")
+    if not isinstance(operations, list) or not operations:
+        raise ValueError("operations must be a non-empty list of dicts")
+
+    remove_indices: List[int] = []
+    insert_fracs: List[np.ndarray] = []
+    for item in operations:
+        if not isinstance(item, dict):
+            raise ValueError(f"operation must be a dict, got {item!r}")
+        op = item.get("op")
+        if op == "remove":
+            idx = item.get("site_index")
+            if (
+                isinstance(idx, bool)
+                or not isinstance(idx, (int, np.integer))
+                or not (0 <= int(idx) < n_sites)
+            ):
+                raise ValueError(
+                    f"remove site_index {idx!r} out of range [0, {n_sites})"
+                )
+            remove_indices.append(int(idx))
+        elif op == "insert":
+            try:
+                frac = np.asarray(item["fractional"], dtype=float)
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(f"bad insert fractional {item!r}: {exc}") from exc
+            if frac.shape != (3,) or not np.all(np.isfinite(frac)):
+                raise ValueError(f"insert fractional must be 3 finite numbers: {item!r}")
+            insert_fracs.append(frac % 1.0)
+        else:
+            raise ValueError(f"unknown operation op {op!r} in {item!r}")
+
+    if len(set(remove_indices)) != len(remove_indices):
+        raise ValueError(f"duplicate site_index in remove operations: {remove_indices}")
+
+    remove_set = set(remove_indices)
+    cell = np.asarray(host_structure.cell, dtype=float)
+    ref_kind_name = sites[0].kind_name
+    ref_symbol = host_structure.get_kind(ref_kind_name).symbol
+
+    out = orm.StructureData(cell=host_structure.cell)
+    for index, site in enumerate(sites):
+        if index in remove_set:
+            continue
+        kind = host_structure.get_kind(site.kind_name)
+        out.append_atom(
+            symbols=kind.symbol,
+            name=site.kind_name,
+            position=tuple(float(v) for v in site.position),
+        )
+    for frac in insert_fracs:
+        cart = frac @ cell
+        out.append_atom(
+            symbols=ref_symbol,
+            name=ref_kind_name,
+            position=tuple(float(v) for v in cart),
+        )
+    return out
+
+
+def defect_centers_cartesian(host_structure, defect: Dict[str, Any]) -> List[np.ndarray]:
+    """Cartesian positions of all defect centers in ``host_structure``.
+
+    Legacy ``type: vacancy`` / ``type: interstitial`` dictionaries return a
+    single-element list (same position as :func:`defect_center`). Dictionaries
+    carrying ``operations`` return one Cartesian position per remove (removed
+    site position) and per insert (inserted atom position).
+    """
+    d = dict(defect)
+    if "operations" in d:
+        ops = d["operations"] or []
+        if not ops:
+            raise ValueError("defect operations list is empty")
+        cell = np.asarray(host_structure.cell, dtype=float)
+        sites = list(host_structure.sites)
+        centers = []
+        for item in ops:
+            op = item.get("op")
+            if op == "remove":
+                idx = int(item["site_index"])
+                if not (0 <= idx < len(sites)):
+                    raise ValueError(f"remove site_index {idx} out of range")
+                centers.append(np.asarray(sites[idx].position, dtype=float))
+            elif op == "insert":
+                frac = np.asarray(item["fractional"], dtype=float) % 1.0
+                centers.append(frac @ cell)
+            else:
+                raise ValueError(f"unknown operation op {op!r}")
+        return centers
+    return [np.asarray(defect_center(host_structure, d), dtype=float)]
+
+
+def multi_selective_dynamics_flags(structure, centers, radius: float):
+    """Per-atom flags: movable if within ``radius`` of ANY center (minimum image).
+
+    Returns ``None`` (relax all) when ``radius <= 0`` or ``centers`` is empty,
+    matching the convention of :func:`selective_dynamics_flags`.
+    """
+    radius = float(radius)
+    center_list = [np.asarray(c, dtype=float) for c in (centers or [])]
+    if radius <= 0.0 or not center_list:
+        return None
+    cell = np.asarray(structure.cell, dtype=float)
+    inv_cell = np.linalg.inv(cell)
+    flags = []
+    for site in structure.sites:
+        pos = np.asarray(site.position, dtype=float)
+        movable = False
+        for center in center_list:
+            frac = (pos - center) @ inv_cell
+            frac -= np.round(frac)
+            if float(np.linalg.norm(frac @ cell)) <= radius:
+                movable = True
+                break
+        flags.append([True, True, True] if movable else [False, False, False])
+    return flags

@@ -1140,3 +1140,107 @@ class TestChildSchedulerOptions:
             computer = _Computer()
 
         require_partition({}, _Code(), "host")  # no raise
+
+
+class TestMultiDefectHelpers:
+    """Pure helpers for multi-operation defects and multi-center masks."""
+
+    def _host(self):
+        import numpy as np
+        from aiida import orm
+
+        s = orm.StructureData(cell=[[4.0, 0, 0], [0, 4.0, 0], [0, 0, 4.0]])
+        for pos in ([0, 0, 0], [0.5, 0.5, 0.5], [0.5, 0, 0], [0, 0.5, 0],
+                    [0, 0, 0.5], [0.25, 0.25, 0.25], [0.75, 0.75, 0.75], [0.5, 0.5, 0]):
+            s.append_atom(symbols="U", name="U", position=(np.array(pos) @ np.array(s.cell)).tolist())
+        return s
+
+    def test_remove_two_unsorted_indices(self):
+        import numpy as np
+        from aiida_uranium_workflow.utils.defects import apply_defect_operations
+
+        host = self._host()
+        orig = [tuple(s.position) for s in host.sites]
+        out = apply_defect_operations(host, [
+            {"op": "remove", "site_index": 5},
+            {"op": "remove", "site_index": 1},
+        ])
+        assert len(out.sites) == 6
+        expected = [p for i, p in enumerate(orig) if i not in (1, 5)]
+        assert [tuple(s.position) for s in out.sites] == expected
+        assert all(s.kind_name == "U" for s in out.sites)
+        assert np.allclose(out.cell, host.cell)
+
+    def test_remove_one_insert_two_dumbbell_and_kinds(self):
+        import numpy as np
+        from aiida_uranium_workflow.utils.defects import apply_defect_operations
+
+        host = self._host()
+        out = apply_defect_operations(host, [
+            {"op": "remove", "site_index": 0},
+            {"op": "insert", "fractional": [0.98, 0.98, 0.98]},
+            {"op": "insert", "fractional": [0.02, 0.02, 0.02]},
+        ])
+        assert len(out.sites) == len(host.sites) + 1
+        assert all(s.kind_name == "U" for s in out.sites)
+        cell = np.asarray(out.cell)
+        # inserted atoms wrapped into the unit cell at expected Cartesian positions
+        expected_a = (np.array([0.98, 0.98, 0.98]) @ cell)
+        positions = np.array([s.position for s in out.sites])
+        assert np.min(np.linalg.norm(positions - expected_a, axis=1)) < 1e-6
+
+    def test_insert_two_gives_n_plus_two(self):
+        from aiida_uranium_workflow.utils.defects import apply_defect_operations
+
+        host = self._host()
+        out = apply_defect_operations(host, [
+            {"op": "insert", "fractional": [0.1, 0.2, 0.3]},
+            {"op": "insert", "fractional": [0.4, 0.5, 0.6]},
+        ])
+        assert len(out.sites) == len(host.sites) + 2
+
+    def test_invalid_indices_raise_value_error(self):
+        import pytest
+        from aiida_uranium_workflow.utils.defects import apply_defect_operations
+
+        host = self._host()
+        for ops in (
+            [{"op": "remove", "site_index": 1}, {"op": "remove", "site_index": 1}],
+            [{"op": "remove", "site_index": 99}],
+            [{"op": "remove", "site_index": -1}],
+            [{"op": "unknown"}],
+        ):
+            with pytest.raises(ValueError):
+                apply_defect_operations(host, ops)
+
+    def test_defect_centers_cartesian_legacy_and_multi(self):
+        import numpy as np
+        from aiida_uranium_workflow.utils.defects import defect_centers_cartesian
+
+        host = self._host()
+        legacy = defect_centers_cartesian(host, {"type": "vacancy", "site_index": 3})
+        assert len(legacy) == 1
+        assert np.allclose(legacy[0], np.asarray(host.sites[3].position))
+        multi = defect_centers_cartesian(host, {
+            "operations": [
+                {"op": "remove", "site_index": 2},
+                {"op": "insert", "fractional": [0.5, 0.25, 0.0]},
+            ]
+        })
+        assert len(multi) == 2
+        cell = np.asarray(host.cell)
+        assert np.allclose(multi[0], np.asarray(host.sites[2].position))
+        assert np.allclose(multi[1], np.array([0.5, 0.25, 0.0]) @ cell)
+
+    def test_multi_selective_dynamics_flags_union_and_off(self):
+        from aiida_uranium_workflow.utils.defects import multi_selective_dynamics_flags
+
+        host = self._host()
+        centers = [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]]  # second center near atom at (4,0,0) by min image
+        flags = multi_selective_dynamics_flags(host, centers, 1.2)
+        assert flags is not None and len(flags) == len(host.sites)
+        assert flags[0] == [True, True, True]
+        assert flags[2] == [True, True, True]  # atom at (2,0,0) is 1.0 A from (3,0,0)
+        assert flags[3] == [False, False, False]  # atom at (0,2,0) is outside both spheres
+        assert multi_selective_dynamics_flags(host, centers, 0.0) is None
+        assert multi_selective_dynamics_flags(host, [], 3.5) is None
